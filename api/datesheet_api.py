@@ -6,10 +6,13 @@ from datetime import datetime, timezone, date
 from typing import Optional, List
 from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form
 from sqlalchemy.orm import Session
-from sqlalchemy import desc
+from sqlalchemy import desc, func
 
 from db.session import get_db
 from models.datesheet_db import DatesheetDB, DatesheetEntryDB
+from models.exam import Exam
+from models.exam_paper_db import ExamPaperDB
+from models.teacher_assignment_db import TeacherAssignmentDB
 from models.student_db import StudentDB
 from models.parent_student_db import ParentStudentDB
 from models.user_db import UserDB
@@ -22,7 +25,7 @@ router = APIRouter(prefix="/datesheets", tags=["Datesheet"])
 @router.post("/")
 def create_datesheet(
     payload: dict,
-    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "Teacher", "Staff"])),
+    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "SuperAdmin"])),
     db: Session = Depends(get_db),
 ):
     title = (payload.get("title") or payload.get("exam_title") or "").strip()
@@ -71,9 +74,11 @@ def create_datesheet(
 def update_datesheet(
     datesheet_id: str,
     payload: dict,
-    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "Teacher", "Staff"])),
+    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "SuperAdmin"])),
     db: Session = Depends(get_db),
 ):
+    if (user.role or "").strip().lower() not in {"admin", "principal", "vice_principal", "superadmin"}:
+        raise HTTPException(status_code=403, detail="Only administrators can publish or unpublish datesheets.")
     ds = db.query(DatesheetDB).filter(DatesheetDB.id == datesheet_id, DatesheetDB.school_id == user.school_id).first()
     if not ds:
         raise HTTPException(status_code=404, detail="Datesheet not found.")
@@ -109,9 +114,11 @@ def update_datesheet(
 @router.post("/{datesheet_id}/publish")
 def toggle_publish_datesheet(
     datesheet_id: str,
-    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "Teacher", "Staff"])),
+    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "SuperAdmin"])),
     db: Session = Depends(get_db),
 ):
+    if (user.role or "").strip().lower() not in {"admin", "principal", "vice_principal", "superadmin"}:
+        raise HTTPException(status_code=403, detail="Only administrators can publish or unpublish datesheets.")
     ds = db.query(DatesheetDB).filter(DatesheetDB.id == datesheet_id, DatesheetDB.school_id == user.school_id).first()
     if not ds:
         raise HTTPException(status_code=404, detail="Datesheet not found.")
@@ -156,9 +163,13 @@ def toggle_publish_datesheet(
 @router.delete("/{datesheet_id}")
 def delete_datesheet(
     datesheet_id: str,
-    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "Teacher", "Staff"])),
+    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "SuperAdmin"])),
     db: Session = Depends(get_db),
 ):
+    if (user.role or "").strip().lower() not in {"admin", "principal", "vice_principal", "superadmin"}:
+        raise HTTPException(status_code=403, detail="Only administrators can delete datesheets.")
+    if (user.role or "").strip().lower() not in {"admin", "principal", "vice_principal", "superadmin"}:
+        raise HTTPException(status_code=403, detail="Only administrators can publish or unpublish datesheets.")
     ds = db.query(DatesheetDB).filter(DatesheetDB.id == datesheet_id, DatesheetDB.school_id == user.school_id).first()
     if not ds:
         raise HTTPException(status_code=404, detail="Datesheet not found.")
@@ -168,79 +179,309 @@ def delete_datesheet(
 
 
 # ── ALIAS FOR MOBILE APP: GET CLASS DATESHEETS ─────────────────────────
+def _build_published_exam_sheets(db: Session, school_id, grade: str, section: Optional[str] = None) -> list:
+    from models.exam import Exam
+    from models.exam_paper_db import ExamPaperDB
+
+    today = date.today()
+    g_up = str(grade or "").strip().upper()
+    s_up = str(section or "").strip().upper() if section else None
+
+    exams = (
+        db.query(Exam)
+        .filter(Exam.school_id == school_id, Exam.schedule_published == True)
+        .order_by(desc(Exam.schedule_published_at), desc(Exam.created_at))
+        .all()
+    )
+    out = []
+    for ex in exams:
+        pq = db.query(ExamPaperDB).filter(
+            ExamPaperDB.school_id == school_id,
+            ExamPaperDB.exam_id == ex.id,
+            func.upper(func.trim(ExamPaperDB.grade)) == g_up,
+        )
+        if s_up:
+            pq = pq.filter(func.upper(func.trim(ExamPaperDB.section)) == s_up)
+        papers = pq.order_by(ExamPaperDB.exam_date.asc(), ExamPaperDB.start_time.asc()).all()
+        if not papers:
+            continue
+
+        # Deduplicate identical subject papers across sections when viewing at grade level
+        seen = set()
+        entries = []
+        for p in papers:
+            key = (str(p.subject_id), p.exam_date.isoformat() if p.exam_date else "", p.start_time or "", p.end_time or "")
+            if key in seen:
+                continue
+            seen.add(key)
+            days_left = (p.exam_date - today).days if p.exam_date else 0
+            entries.append({
+                "id": str(p.id),
+                "subject_name": p.subject_name,
+                "subject_code": p.subject_code,
+                "exam_date": p.exam_date.isoformat() if p.exam_date else "",
+                "start_time": p.start_time,
+                "end_time": p.end_time,
+                "venue": getattr(p, "room_number", None) or getattr(p, "room", None),
+                "syllabus_remarks": getattr(p, "instructions", None),
+                "days_left": days_left,
+                "is_upcoming": days_left >= 0,
+            })
+
+        pub_dt = getattr(ex, "schedule_published_at", None) or ex.created_at
+        out.append({
+            "id": str(ex.id),
+            "title": ex.name,
+            "exam_title": ex.name,
+            "grade": grade,
+            "section": section or "ALL",
+            "academic_year": ex.academic_year or "2025-26",
+            "session_year": ex.academic_year or "2025-26",
+            "academic_term": ex.term or "Current",
+            "pdf_url": None,
+            "is_published": True,
+            "published_at": pub_dt.isoformat() if pub_dt else None,
+            "created_at": ex.created_at.isoformat() if ex.created_at else None,
+            "entries_count": len(entries),
+            "entries": sorted(entries, key=lambda x: x["exam_date"]),
+        })
+    return out
+
+
 @router.get("/class/{grade}")
 def get_class_datesheets_alias(
     grade: str,
     user: UserDB = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    today = date.today()
+    # Include published Exam schedules (authoritative Phase 6+ examinations)
+    res = _build_published_exam_sheets(db, user.school_id, grade)
+
+    # Include only standalone published DatesheetDB rows (not linked to an Exam, avoiding duplicates/orphans)
     sheets = db.query(DatesheetDB).filter(
         DatesheetDB.school_id == user.school_id,
         DatesheetDB.is_published == True,
+        DatesheetDB.exam_id.is_(None),
         (DatesheetDB.grade == grade) | (DatesheetDB.grade == "ALL")
     ).order_by(desc(DatesheetDB.published_at)).all()
 
-    res = []
     for s in sheets:
-        entries = [{
-            "id": str(e.id),
-            "subject_name": e.subject_name,
-            "subject_code": e.subject_code,
-            "exam_date": e.exam_date.isoformat(),
-            "start_time": e.start_time,
-            "end_time": e.end_time,
-            "venue": e.venue,
-            "syllabus_remarks": e.syllabus_remarks,
-        } for e in s.entries]
+        entries = []
+        for e in s.entries:
+            days_left = (e.exam_date - today).days
+            entries.append({
+                "id": str(e.id),
+                "subject_name": e.subject_name,
+                "subject_code": e.subject_code,
+                "exam_date": e.exam_date.isoformat(),
+                "start_time": e.start_time,
+                "end_time": e.end_time,
+                "venue": e.venue,
+                "syllabus_remarks": e.syllabus_remarks,
+                "days_left": days_left,
+                "is_upcoming": days_left >= 0,
+            })
 
         res.append({
             "id": str(s.id),
             "title": s.title,
+            "exam_title": s.title,
             "grade": s.grade,
             "section": s.section,
             "academic_year": s.academic_year,
+            "session_year": s.academic_year,
+            "academic_term": "Term",
             "pdf_url": s.pdf_url,
             "is_published": s.is_published,
             "published_at": s.published_at.isoformat() if s.published_at else None,
             "created_at": s.created_at.isoformat(),
             "entries_count": len(entries),
-            "entries": entries,
+            "entries": sorted(entries, key=lambda x: x["exam_date"]),
         })
+
+    res.sort(key=lambda x: x.get("published_at") or "", reverse=True)
     return res
 
 
 @router.get("/admin")
 def list_datesheets_admin(
-    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "Teacher", "Staff"])),
+    academic_year: Optional[str] = None,
+    exam_id: Optional[str] = None,
+    grade: Optional[str] = None,
+    section: Optional[str] = None,
+    subject_name: Optional[str] = None,
+    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "SuperAdmin", "Teacher", "ClassTeacher", "SubjectTeacher", "Staff"])),
     db: Session = Depends(get_db),
 ):
-    sheets = db.query(DatesheetDB).filter(DatesheetDB.school_id == user.school_id).order_by(desc(DatesheetDB.created_at)).all()
-    res = []
-    for s in sheets:
-        entries = [{
-            "id": str(e.id),
-            "subject_name": e.subject_name,
-            "subject_code": e.subject_code,
-            "exam_date": e.exam_date.isoformat(),
-            "start_time": e.start_time,
-            "end_time": e.end_time,
-            "venue": e.venue,
-            "syllabus_remarks": e.syllabus_remarks,
-        } for e in s.entries]
+    role_lower = (user.role or "").strip().lower()
+    is_admin = role_lower in {"admin", "principal", "vice_principal", "superadmin"}
 
+    # For teachers, resolve their assigned (grade, section) pairs so they only see relevant class schedules
+    teacher_pairs = None
+    if not is_admin:
+        ta_rows = db.query(TeacherAssignmentDB).filter(
+            TeacherAssignmentDB.school_id == user.school_id,
+            TeacherAssignmentDB.teacher_user_id == user.id,
+            TeacherAssignmentDB.is_active == True,
+        ).all()
+        teacher_pairs = {(str(a.grade).strip().upper(), str(a.section).strip().upper()) for a in ta_rows}
+
+    q = db.query(DatesheetDB).filter(DatesheetDB.school_id == user.school_id)
+    if academic_year:
+        q = q.filter(DatesheetDB.academic_year == academic_year.strip())
+    if exam_id:
+        q = q.filter(DatesheetDB.exam_id == exam_id.strip())
+    sheets = q.order_by(desc(DatesheetDB.created_at)).all()
+
+    # Also include all Exams that do not have a DatesheetDB row (or replace linked DatesheetDB with live Exam data)
+    exam_q = db.query(Exam).filter(Exam.school_id == user.school_id)
+    if academic_year:
+        exam_q = exam_q.filter(Exam.academic_year == academic_year.strip())
+    if exam_id:
+        exam_q = exam_q.filter(Exam.id == exam_id.strip())
+    if not is_admin:
+        exam_q = exam_q.filter(Exam.schedule_published == True)
+    exams_list = exam_q.order_by(desc(Exam.schedule_published_at), desc(Exam.created_at)).all()
+
+    res = []
+    seen_exam_ids = set()
+
+    def _append_exam_sheet(ex_obj: Exam, ds_obj: Optional[DatesheetDB] = None):
+        if str(ex_obj.id) in seen_exam_ids:
+            return
+        paper_q = db.query(ExamPaperDB).filter(ExamPaperDB.school_id == user.school_id, ExamPaperDB.exam_id == ex_obj.id)
+        if grade:
+            paper_q = paper_q.filter(func.upper(func.trim(ExamPaperDB.grade)) == grade.strip().upper())
+        if section:
+            paper_q = paper_q.filter(func.upper(func.trim(ExamPaperDB.section)) == section.strip().upper())
+        papers = paper_q.order_by(ExamPaperDB.exam_date.asc(), ExamPaperDB.start_time.asc(), ExamPaperDB.grade.asc(), ExamPaperDB.section.asc()).all()
+        if teacher_pairs is not None:
+            papers = [p for p in papers if (str(p.grade).strip().upper(), str(p.section).strip().upper()) in teacher_pairs]
+        if subject_name:
+            needle = subject_name.strip().lower()
+            papers = [p for p in papers if needle in (p.subject_name or "").lower()]
+        if not papers and (grade or section or subject_name or teacher_pairs is not None):
+            return
+
+        grouped_map = {}
+        raw_papers = []
+        for p in papers:
+            raw_papers.append({
+                "id": str(p.id),
+                "grade": p.grade,
+                "section": p.section,
+                "class_label": f"{p.grade}-{p.section}",
+                "subject_id": str(p.subject_id),
+                "subject_name": p.subject_name,
+                "subject_code": p.subject_code,
+                "exam_date": p.exam_date.isoformat() if p.exam_date else "",
+                "start_time": p.start_time or "",
+                "end_time": p.end_time or "",
+                "venue": p.room_number or "",
+                "syllabus_remarks": p.instructions or "",
+                "max_marks": p.max_marks,
+                "passing_marks": p.passing_marks,
+            })
+            g_key = (
+                str(p.subject_id),
+                p.exam_date.isoformat() if p.exam_date else "",
+                p.start_time or "",
+                p.end_time or "",
+                p.room_number or "",
+                p.instructions or "",
+            )
+            if g_key not in grouped_map:
+                grouped_map[g_key] = {
+                    "id": str(p.id),
+                    "subject_id": str(p.subject_id),
+                    "subject_name": p.subject_name,
+                    "subject_code": p.subject_code,
+                    "exam_date": p.exam_date.isoformat() if p.exam_date else "",
+                    "start_time": p.start_time or "",
+                    "end_time": p.end_time or "",
+                    "venue": p.room_number or "",
+                    "syllabus_remarks": p.instructions or "",
+                    "applicable_classes": [],
+                    "paper_count": 0,
+                }
+            cls_lbl = f"{p.grade}-{p.section}"
+            if cls_lbl not in grouped_map[g_key]["applicable_classes"]:
+                grouped_map[g_key]["applicable_classes"].append(cls_lbl)
+            grouped_map[g_key]["paper_count"] += 1
+
+        entries = list(grouped_map.values())
+        unique_grades = sorted({p.grade for p in papers}, key=lambda x: (0, int(x)) if str(x).isdigit() else (1, str(x)))
+        unique_class_secs = sorted({f"{p.grade}-{p.section}" for p in papers})
+        unique_subjects = {str(p.subject_id) for p in papers}
+        pub_dt = getattr(ex_obj, "schedule_published_at", None) or (ds_obj.published_at if ds_obj else None)
+
+        seen_exam_ids.add(str(ex_obj.id))
         res.append({
-            "id": str(s.id),
-            "title": s.title,
-            "grade": s.grade,
-            "section": s.section,
-            "academic_year": s.academic_year,
-            "pdf_url": s.pdf_url,
-            "is_published": s.is_published,
-            "published_at": s.published_at.isoformat() if s.published_at else None,
-            "created_at": s.created_at.isoformat(),
+            "id": str(ds_obj.id) if ds_obj else str(ex_obj.id),
+            "exam_id": str(ex_obj.id),
+            "title": ex_obj.name,
+            "grade": ", ".join(unique_grades) if unique_grades else "ALL",
+            "section": f"{len(unique_class_secs)} class-sections" if unique_class_secs else "ALL",
+            "applicable_grades": unique_grades,
+            "applicable_class_sections": unique_class_secs,
+            "academic_year": ex_obj.academic_year,
+            "pdf_url": ds_obj.pdf_url if ds_obj else None,
+            "is_published": bool(ex_obj.schedule_published),
+            "published_at": pub_dt.isoformat() if pub_dt else None,
+            "created_at": ex_obj.created_at.isoformat() if ex_obj.created_at else None,
+            "unique_subjects_count": len(unique_subjects),
+            "total_papers_count": len(papers),
             "entries_count": len(entries),
             "entries": entries,
+            "raw_papers": raw_papers,
+            "can_manage": is_admin,
         })
+
+    ds_by_exam = {str(s.exam_id): s for s in sheets if s.exam_id}
+    for ex_obj in exams_list:
+        _append_exam_sheet(ex_obj, ds_by_exam.get(str(ex_obj.id)))
+
+    for s in sheets:
+        if s.exam_id:
+            continue
+            if teacher_pairs is not None and s.grade != "ALL":
+                if not any(g == str(s.grade).strip().upper() for g, _ in teacher_pairs):
+                    continue
+            if grade and s.grade != "ALL" and str(s.grade).strip() != grade.strip():
+                continue
+            entries = [{
+                "id": str(e.id),
+                "subject_name": e.subject_name,
+                "subject_code": e.subject_code,
+                "exam_date": e.exam_date.isoformat(),
+                "start_time": e.start_time,
+                "end_time": e.end_time,
+                "venue": e.venue,
+                "syllabus_remarks": e.syllabus_remarks,
+                "applicable_classes": [f"{s.grade}-{s.section}"] if s.grade != "ALL" else [],
+                "paper_count": 1,
+            } for e in s.entries if not subject_name or subject_name.strip().lower() in (e.subject_name or "").lower()]
+
+            res.append({
+                "id": str(s.id),
+                "exam_id": None,
+                "title": s.title,
+                "grade": s.grade,
+                "section": s.section,
+                "applicable_grades": [s.grade] if s.grade != "ALL" else [],
+                "applicable_class_sections": [f"{s.grade}-{s.section}"] if s.grade != "ALL" else [],
+                "academic_year": s.academic_year,
+                "pdf_url": s.pdf_url,
+                "is_published": s.is_published,
+                "published_at": s.published_at.isoformat() if s.published_at else None,
+                "created_at": s.created_at.isoformat(),
+                "unique_subjects_count": len({e["subject_name"] for e in entries}),
+                "total_papers_count": len(entries),
+                "entries_count": len(entries),
+                "entries": entries,
+                "can_manage": is_admin,
+            })
     return res
 
 
@@ -254,15 +495,18 @@ def get_parent_datesheet(
     if not student:
         raise HTTPException(status_code=404, detail="Student not found.")
 
-    # Find published datesheet for this student's grade and section (or section ALL)
+    # Authoritative published Exam schedules for this student's grade & section
+    res = _build_published_exam_sheets(db, user.school_id, student.grade, student.section)
+
+    # Standalone published DatesheetDB rows (not linked to an Exam)
     sheets = db.query(DatesheetDB).filter(
         DatesheetDB.school_id == user.school_id,
         DatesheetDB.is_published == True,
+        DatesheetDB.exam_id.is_(None),
         (DatesheetDB.grade == student.grade) | (DatesheetDB.grade == "ALL"),
         (DatesheetDB.section == student.section) | (DatesheetDB.section == "ALL")
     ).order_by(desc(DatesheetDB.published_at)).all()
 
-    res = []
     today = date.today()
     for s in sheets:
         entries = []
@@ -284,6 +528,7 @@ def get_parent_datesheet(
         res.append({
             "id": str(s.id),
             "title": s.title,
+            "exam_title": s.title,
             "grade": s.grade,
             "section": s.section,
             "academic_year": s.academic_year,
@@ -292,51 +537,7 @@ def get_parent_datesheet(
             "entries": sorted(entries, key=lambda x: x["exam_date"]),
         })
 
-    return res
-
-
-# ── ALIAS FOR MOBILE APP: GET DATESHEETS BY GRADE ──────────────────────
-@router.get("/class/{grade}")
-def get_datesheets_by_grade(
-    grade: str,
-    user: UserDB = Depends(get_current_user),
-    db: Session = Depends(get_db),
-):
-    """Alias for mobile app: GET /datesheets/class/{grade}."""
-    sheets = db.query(DatesheetDB).filter(
-        DatesheetDB.school_id == user.school_id,
-        DatesheetDB.is_published == True,
-        (DatesheetDB.grade == grade) | (DatesheetDB.grade == "ALL"),
-    ).order_by(desc(DatesheetDB.published_at)).all()
-
-    today = date.today()
-    res = []
-    for s in sheets:
-        entries = []
-        for e in s.entries:
-            days_left = (e.exam_date - today).days
-            entries.append({
-                "id": str(e.id),
-                "subject_name": e.subject_name,
-                "subject_code": e.subject_code,
-                "exam_date": e.exam_date.isoformat(),
-                "start_time": e.start_time,
-                "end_time": e.end_time,
-                "venue": e.venue,
-                "syllabus_remarks": e.syllabus_remarks,
-                "days_left": days_left,
-                "is_upcoming": days_left >= 0,
-            })
-        res.append({
-            "id": str(s.id),
-            "title": s.title,
-            "grade": s.grade,
-            "section": s.section,
-            "academic_year": s.academic_year,
-            "pdf_url": s.pdf_url,
-            "published_at": s.published_at.isoformat() if s.published_at else None,
-            "entries": sorted(entries, key=lambda x: x["exam_date"]),
-        })
+    res.sort(key=lambda x: x.get("published_at") or "", reverse=True)
     return res
 
 

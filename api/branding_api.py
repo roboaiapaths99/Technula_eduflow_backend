@@ -66,16 +66,24 @@ def update_school_branding(
     db: Session = Depends(get_db),
 ):
     target_school_id = school_id or user.school_id
+    if (user.role or "").strip().lower() != "superadmin" and str(target_school_id) != str(user.school_id):
+        raise HTTPException(status_code=403, detail="Not authorized to modify another school's branding.")
     school = db.query(SchoolDB).filter(SchoolDB.id == target_school_id).first()
     if not school:
         raise HTTPException(status_code=404, detail="School not found.")
 
     if "brand_color" in payload:
-        school.brand_color = str(payload["brand_color"]).strip()
+        color_val = str(payload["brand_color"] or "").strip()
+        if color_val:
+            school.brand_color = color_val
     if "powered_by_text" in payload:
         school.powered_by_text = str(payload["powered_by_text"]).strip()
     if "logo_url" in payload:
         school.logo_url = payload["logo_url"]
+    if "stamp_url" in payload:
+        school.stamp_url = payload["stamp_url"]
+    if "signature_url" in payload:
+        school.signature_url = payload["signature_url"]
     if "parent_profile_approval_required" in payload:
         school.parent_profile_approval_required = bool(payload["parent_profile_approval_required"])
     if "birthday_template" in payload:
@@ -86,6 +94,9 @@ def update_school_branding(
     return {
         "success": True,
         "message": "School branding and configuration updated.",
+        "logo_url": school.logo_url,
+        "stamp_url": school.stamp_url,
+        "signature_url": school.signature_url,
         "brand_color": getattr(school, "brand_color", "#635bff"),
         "powered_by_text": getattr(school, "powered_by_text", "Powered by Technula-Gaj"),
         "parent_profile_approval_required": getattr(school, "parent_profile_approval_required", False),

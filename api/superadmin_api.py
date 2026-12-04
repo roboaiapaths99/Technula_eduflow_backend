@@ -17,6 +17,7 @@ from models.student_db import StudentDB
 from models.audit_log_db import AuditLogDB
 from auth.dependencies import require_super_admin, get_current_user
 from auth.auth_service import create_access_token
+from core.sanitizer import validate_phone
 
 router = APIRouter(prefix="/superadmin", tags=["SuperAdmin"])
 
@@ -85,6 +86,14 @@ def list_all_schools(
     else:
         schools = query.order_by(SchoolDB.created_at.desc()).all()
 
+    from models.subscription_plan_db import SubscriptionPlanDB
+
+    school_ids = [s.id for s in schools]
+    sub_plan_map = {}
+    if school_ids:
+        subs = db.query(SubscriptionPlanDB).filter(SubscriptionPlanDB.school_id.in_(school_ids)).all()
+        sub_plan_map = {str(sub.school_id): sub.plan_tier for sub in subs if sub.plan_tier}
+
     results = []
     for s in schools:
         student_count = db.query(func.count(StudentDB.id)).filter(
@@ -102,9 +111,12 @@ def list_all_schools(
             UserDB.is_active == True,
         ).scalar() or 0
 
+        plan_tier = sub_plan_map.get(str(s.id)) or getattr(s, "subscription_plan", None) or "starter"
+
         results.append({
             "id": str(s.id),
             "name": s.name,
+            "code": s.code,
             "board": s.board,
             "city": s.city,
             "state": s.state,
@@ -113,6 +125,7 @@ def list_all_schools(
             "logo_url": s.logo_url,
             "is_active": s.is_active,
             "is_suspended": s.is_suspended,
+            "subscription_plan": plan_tier,
             "max_students": s.max_students,
             "max_teachers": s.max_teachers,
             "student_count": student_count,
@@ -163,9 +176,14 @@ def get_school_detail(
         UserDB.school_id == school.id, UserDB.role == "Admin"
     ).first()
 
+    from models.subscription_plan_db import SubscriptionPlanDB
+    sub = db.query(SubscriptionPlanDB).filter(SubscriptionPlanDB.school_id == school.id).first()
+    plan_tier = (sub.plan_tier if sub and sub.plan_tier else getattr(school, "subscription_plan", None)) or "starter"
+
     return {
         "id": str(school.id),
         "name": school.name,
+        "code": school.code,
         "board": school.board,
         "affiliation_no": school.affiliation_no,
         "principal_name": school.principal_name,
@@ -179,6 +197,7 @@ def get_school_detail(
         "logo_url": school.logo_url,
         "is_active": school.is_active,
         "is_suspended": school.is_suspended,
+        "subscription_plan": plan_tier,
         "max_students": school.max_students,
         "max_teachers": school.max_teachers,
         "student_count": student_count,
@@ -285,7 +304,8 @@ def update_school_detail_and_plan(
     if "state" in payload:
         school.state = (payload["state"] or "").strip()
     if "phone" in payload:
-        school.phone = (payload["phone"] or "").strip()
+        raw_phone = (payload["phone"] or "").strip() or None
+        school.phone = validate_phone(raw_phone, required=False, field_name="School Phone Number") if raw_phone else None
 
     # Update student & staff quotas
     if "max_students" in payload and payload["max_students"] is not None:

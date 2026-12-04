@@ -9,8 +9,57 @@ Produces high-fidelity branded report cards with:
 - Teacher feedback & principal signature
 """
 from __future__ import annotations
-from typing import Dict, Any
+import base64
+import html as _html
+import mimetypes
+from pathlib import Path
+from typing import Dict, Any, List, Optional
 from datetime import date
+
+
+def _esc(val: Any) -> str:
+    return _html.escape(str(val)) if val is not None else ""
+
+
+def _resolve_image_for_html(url: Optional[str]) -> str:
+    """
+    Convert stored relative/R2 asset URLs into inline base64 data URIs so
+    printable HTML documents (about:blank popups, iframe srcDoc, PDFs) always
+    render crest, seal, signature, and photo images reliably.
+    """
+    if not url:
+        return ""
+    raw = str(url).strip()
+    if not raw or raw.startswith("data:"):
+        return raw
+
+    try:
+        from services.storage_service import fetch_asset_bytes, LOCAL_STATIC_DIR
+
+        asset_key = None
+        if raw.startswith("/upload/asset/"):
+            asset_key = raw[len("/upload/asset/"):]
+        elif raw.startswith("/static/"):
+            rel = raw[len("/static/"):].lstrip("/")
+            local_path = (LOCAL_STATIC_DIR / rel).resolve()
+            if str(local_path).startswith(str(LOCAL_STATIC_DIR.resolve())) and local_path.is_file():
+                mime, _ = mimetypes.guess_type(str(local_path))
+                b64 = base64.b64encode(local_path.read_bytes()).decode("ascii")
+                return f"data:{mime or 'image/png'};base64,{b64}"
+        elif ".r2.dev/" in raw:
+            asset_key = raw.split(".r2.dev/", 1)[1]
+
+        if asset_key:
+            data, mime = fetch_asset_bytes(asset_key)
+            if data:
+                if not mime:
+                    mime, _ = mimetypes.guess_type(asset_key)
+                b64 = base64.b64encode(data).decode("ascii")
+                return f"data:{mime or 'image/png'};base64,{b64}"
+    except Exception:
+        pass
+
+    return raw
 
 
 def generate_html_report_card(report_data: Dict[str, Any]) -> str:
@@ -27,11 +76,20 @@ def generate_html_report_card(report_data: Dict[str, Any]) -> str:
     ai_summary = report_data.get("ai_summary", "")
 
     # Calculate overall total & percentage
+    has_marks = len(marks) > 0
     total_obtained = sum(m.get("marks_obtained", 0) for m in marks)
     total_max = sum(m.get("max_marks", 100) for m in marks)
-    overall_pct = round((total_obtained / total_max * 100), 1) if total_max > 0 else 0
+    overall_pct = round((total_obtained / total_max * 100), 1) if (has_marks and total_max > 0) else 0
 
     rows_html = ""
+    if not has_marks:
+        rows_html = """
+        <tr>
+            <td colspan="7" style="text-align:center; padding:18px; color:#64748b; font-style:italic; border-bottom:1px solid #e2e8f0;">
+                No examination marks have been published yet for this student.
+            </td>
+        </tr>
+        """
     for idx, m in enumerate(marks, 1):
         obtained = m.get("marks_obtained", 0)
         max_m = m.get("max_marks", 100)
@@ -200,14 +258,17 @@ def generate_html_report_card(report_data: Dict[str, Any]) -> str:
   </button>
 </div>
 <div class="card">
-  <div class="header">
-    <div class="school-info">
-      <h1>{school.get('name', 'Academic Insights Academy')}</h1>
-      <p>{school.get('address', 'Affiliated with CBSE Board')} | Phone: {school.get('phone', 'N/A')}</p>
+  <div class="header" style="border-bottom: 2px solid {school.get('brand_color') or '#4f46e5'};">
+    <div style="display:flex; align-items:center; gap:14px;">
+      {f'<img src="{_esc(_resolve_image_for_html(school.get("logo_url")))}" alt="Crest" style="width:54px; height:54px; object-fit:contain; border-radius:8px; border:1px solid #e2e8f0; padding:2px; background:#fff;" />' if school.get('logo_url') else ''}
+      <div class="school-info">
+        <h1>{_esc(school.get('name', 'Academic Insights Academy'))}</h1>
+        <p>{_esc(school.get('address', 'Affiliated with CBSE Board'))} | Phone: {_esc(school.get('phone', 'N/A'))}</p>
+      </div>
     </div>
     <div style="text-align:right;">
-      <span class="badge-term">{exam.get('name', 'Term Examination')}</span>
-      <p style="margin:4px 0 0 0; font-size:11px; color:#94a3b8;">Academic Year 2025-26</p>
+      <span class="badge-term" style="background:{school.get('brand_color') or '#4f46e5'}; color:#fff;">{_esc(exam.get('name', 'Term Examination'))}</span>
+      <p style="margin:4px 0 0 0; font-size:11px; color:#94a3b8;">Academic Year {_esc(school.get('academic_year') or '2025-26')}</p>
     </div>
   </div>
 
@@ -438,9 +499,18 @@ def generate_html_progress_letter(data: Dict[str, Any]) -> str:
     feedback = data.get("feedback", {})
     ai_guidance = data.get("ai_guidance", [])
     overall_pct = data.get("overall_percentage", 0)
+    has_marks = len(marks) > 0
 
     # Subject rows
     subject_rows = ""
+    if not has_marks:
+        subject_rows = """
+        <tr>
+            <td colspan="5" style="text-align:center; padding:16px; color:#64748b; font-style:italic; border-bottom:1px solid #e2e8f0;">
+                No examination marks have been published yet for this term.
+            </td>
+        </tr>
+        """
     for idx, m in enumerate(marks, 1):
         obtained = m.get("marks_obtained", 0)
         max_m = m.get("max_marks", 100)
@@ -607,15 +677,18 @@ def generate_html_progress_letter(data: Dict[str, Any]) -> str:
 
 <div class="letter-container">
   <!-- Letterhead -->
-  <div class="letter-header">
-    <div>
-      <h1 class="school-title">{school.get('name', 'Academic Insights Academy')}</h1>
-      <p class="school-meta">Affiliated to CBSE, New Delhi • Affiliation No: {assets.get('affiliation_code', '2730198')}</p>
-      <p class="school-meta">{school.get('address', 'Main Campus, Institutional Area')} • Ph: {school.get('phone', '+91 11 2600 0000')}</p>
+  <div class="letter-header" style="border-bottom: 2px solid {school.get('brand_color') or '#4f46e5'};">
+    <div style="display:flex; align-items:center; gap:14px;">
+      {f'<img src="{_esc(_resolve_image_for_html(school.get("logo_url")))}" alt="Crest" style="width:56px; height:56px; object-fit:contain; border-radius:8px; border:1px solid #e2e8f0; padding:2px; background:#fff;" />' if school.get('logo_url') else ''}
+      <div>
+        <h1 class="school-title">{_esc(school.get('name', 'Academic Insights Academy'))}</h1>
+        <p class="school-meta">Affiliated to {_esc(school.get('board') or 'CBSE')} • Affiliation No: {_esc(assets.get('affiliation_code') or 'N/A')}</p>
+        <p class="school-meta">{_esc(school.get('address') or 'Main Campus')} • Ph: {_esc(school.get('phone') or 'N/A')}</p>
+      </div>
     </div>
     <div style="text-align:right;">
-      <span class="badge-term">{exam.get('term', 'Term 1')} Progress</span>
-      <p style="font-size:11px; color:#64748b; margin-top:8px;">Date: {exam.get('date') or date.today().strftime('%d %b %Y')}</p>
+      <span class="badge-term" style="background:{school.get('brand_color') or '#4f46e5'}; color:#fff;">{_esc(exam.get('term', 'Academic'))} Progress</span>
+      <p style="font-size:11px; color:#64748b; margin-top:8px;">Date: {_esc(exam.get('date') or date.today().strftime('%d %b %Y'))}</p>
     </div>
   </div>
 
@@ -641,15 +714,15 @@ def generate_html_progress_letter(data: Dict[str, Any]) -> str:
   <!-- Key Metrics -->
   <div class="metrics-grid">
     <div class="metric-card">
-      <div class="metric-value">{overall_pct}%</div>
+      <div class="metric-value">{f"{overall_pct}%" if has_marks else "N/A"}</div>
       <div class="metric-label">Term Average</div>
     </div>
     <div class="metric-card">
-      <div class="metric-value">{attendance.get('percentage', 100)}%</div>
+      <div class="metric-value">{f"{attendance['percentage']}%" if attendance.get('percentage') is not None else 'N/A'}</div>
       <div class="metric-label">Attendance ({attendance.get('present_days', 0)}/{attendance.get('total_days', 0)} Days)</div>
     </div>
     <div class="metric-card">
-      <div class="metric-value">{'Distinction' if overall_pct >= 75 else ('Pass' if overall_pct >= 40 else 'Needs Remedial')}</div>
+      <div class="metric-value">{('Distinction' if overall_pct >= 75 else ('Pass' if overall_pct >= 40 else 'Needs Remedial')) if has_marks else 'Pending'}</div>
       <div class="metric-label">Academic Standing</div>
     </div>
     <div class="metric-card">
@@ -698,10 +771,19 @@ def generate_html_progress_letter(data: Dict[str, Any]) -> str:
   <!-- Signatures -->
   <div class="signatures">
     <div class="sig-block">
+      <div style="height:44px;"></div>
       <div class="sig-line"></div>
       <p style="margin:0; font-size:11px; font-weight:600; color:#334155;">Class Teacher</p>
     </div>
     <div class="sig-block">
+      {f'<img src="{_esc(_resolve_image_for_html(assets.get("stamp_image_url")))}" alt="School Seal" style="max-height:52px; margin:0 auto; display:block; object-fit:contain;" />' if assets.get('stamp_image_url') else '<div style="height:52px;"></div>'}
+      <p style="margin:6px 0 0 0; font-size:10px; font-weight:600; color:#64748b;">Official School Seal</p>
+    </div>
+    <div class="sig-block">
+      {f'<img src="{_esc(_resolve_image_for_html(assets.get("signature_image_url")))}" alt="Principal Signature" style="max-height:44px; margin:0 auto; display:block; object-fit:contain;" />' if assets.get('signature_image_url') else '<div style="height:44px;"></div>'}
+      <div class="sig-line"></div>
+      <p style="margin:0; font-size:11px; font-weight:600; color:#334155;">{_esc(assets.get('principal_name') or 'Principal')}</p>
+    </div>
   </div>
 </div>
 
@@ -1054,4 +1136,159 @@ def generate_html_fee_receipt(receipt_data: Dict[str, Any]) -> str:
 </html>
 """
     return html
+
+
+def generate_html_parent_linking_slips(school: Dict[str, Any], slips: List[Dict[str, Any]]) -> str:
+    """
+    Renders a dedicated, clean printable A4 document of Parent Linking Slips
+    (individual or bulk) without any admin navigation or dashboard UI.
+    """
+    school_name = _esc(school.get("name") or "School")
+    school_code = _esc(school.get("code") or "")
+    logo_url = _resolve_image_for_html(school.get("logo_url") or "")
+    brand_color = _esc(school.get("brand_color") or "#4f46e5")
+
+    cards_html = ""
+    for slip in slips:
+        student_name = _esc(slip.get("student_name") or "Student")
+        admission_no = _esc(slip.get("admission_no") or "-")
+        grade = _esc(slip.get("grade") or "-")
+        section = _esc(slip.get("section") or "-")
+        code = _esc(slip.get("code") or "PENDING")
+        relation = _esc(slip.get("relation") or "Parent / Guardian")
+        expires_note = _esc(slip.get("expires_note") or "Single-use verification code")
+
+        crest_html = (
+            f'<img src="{_esc(logo_url)}" alt="Crest" style="width:40px; height:40px; object-fit:contain; border-radius:6px; border:1px solid #e2e8f0; background:#fff;" />'
+            if logo_url else
+            f'<div style="width:40px; height:40px; border-radius:6px; background:{brand_color}; color:#fff; display:flex; align-items:center; justify-content:center; font-weight:800; font-size:16px;">{school_name[:1]}</div>'
+        )
+
+        cards_html += f"""
+        <div class="slip-card">
+          <div class="slip-header" style="border-bottom: 2px solid {brand_color};">
+            <div style="display:flex; align-items:center; gap:10px;">
+              {crest_html}
+              <div>
+                <div class="school-name">{school_name}</div>
+                <div class="slip-subtitle">Parent Mobile App Linking Slip {f'• School Code: <strong>{school_code}</strong>' if school_code else ''}</div>
+              </div>
+            </div>
+            <span class="badge" style="background:{brand_color}; color:#fff;">OFFICIAL SLIP</span>
+          </div>
+
+          <div class="student-grid">
+            <div><label>Student Name</label><strong>{student_name}</strong></div>
+            <div><label>Admission No</label><strong>{admission_no}</strong></div>
+            <div><label>Class & Section</label><strong>Grade {grade} - {section}</strong></div>
+            <div><label>Authorized For</label><strong>{relation}</strong></div>
+          </div>
+
+          <div class="code-box" style="border-color:{brand_color};">
+            <div class="code-label">PARENT LINKING CODE</div>
+            <div class="code-value" style="color:{brand_color};">{code}</div>
+            <div class="code-meta">{expires_note}</div>
+          </div>
+
+          <div class="instructions">
+            <strong>How to Link Your Child in the Parent App:</strong>
+            <ol>
+              <li>Download <strong>Technula EduFlow</strong> from Google Play Store.</li>
+              <li>Select <strong>{school_name}</strong>{f' (Code: <strong>{school_code}</strong>)' if school_code else ''}.</li>
+              <li>Sign in with your registered mobile number and enter linking code <strong>{code}</strong> when prompted.</li>
+            </ol>
+          </div>
+        </div>
+        """
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Parent Linking Slips - {school_name}</title>
+<style>
+  @page {{ size: A4; margin: 12mm; }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    margin: 0;
+    padding: 16px;
+    background: #f1f5f9;
+    color: #0f172a;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }}
+  .toolbar {{
+    max-width: 820px;
+    margin: 0 auto 14px auto;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }}
+  .slips-container {{
+    max-width: 820px;
+    margin: 0 auto;
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 16px;
+  }}
+  .slip-card {{
+    background: #ffffff;
+    border: 1px dashed #94a3b8;
+    border-radius: 10px;
+    padding: 18px 22px;
+    page-break-inside: avoid;
+    break-inside: avoid;
+  }}
+  .slip-header {{
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding-bottom: 10px;
+    margin-bottom: 12px;
+  }}
+  .school-name {{ font-size: 15px; font-weight: 800; color: #0f172a; }}
+  .slip-subtitle {{ font-size: 11px; color: #475569; margin-top: 2px; }}
+  .badge {{ font-size: 10px; font-weight: 700; padding: 3px 8px; border-radius: 999px; letter-spacing: 0.4px; }}
+  .student-grid {{
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 10px;
+    margin-bottom: 12px;
+    font-size: 12px;
+  }}
+  .student-grid label {{ display: block; font-size: 10px; color: #64748b; text-transform: uppercase; font-weight: 700; }}
+  .student-grid strong {{ color: #0f172a; font-size: 12.5px; }}
+  .code-box {{
+    background: #f8fafc;
+    border: 1.5px solid #4f46e5;
+    border-radius: 8px;
+    padding: 10px 14px;
+    text-align: center;
+    margin-bottom: 10px;
+  }}
+  .code-label {{ font-size: 10px; font-weight: 700; color: #64748b; letter-spacing: 0.8px; }}
+  .code-value {{ font-size: 22px; font-weight: 800; font-family: monospace; letter-spacing: 3px; margin: 2px 0; }}
+  .code-meta {{ font-size: 10.5px; color: #64748b; }}
+  .instructions {{ font-size: 11px; color: #334155; line-height: 1.5; }}
+  .instructions ol {{ margin: 4px 0 0 18px; padding: 0; }}
+  @media print {{
+    body {{ background: #ffffff; padding: 0; }}
+    .no-print {{ display: none !important; }}
+    .slip-card {{ border-color: #cbd5e1; }}
+  }}
+</style>
+</head>
+<body>
+<div class="toolbar no-print">
+  <div style="font-size:13px; font-weight:700; color:#334155;">Parent Linking Slips ({len(slips)})</div>
+  <button onclick="window.print()" style="background:{brand_color}; color:#fff; border:none; padding:9px 18px; border-radius:8px; font-weight:700; font-size:13px; cursor:pointer;">
+    🖨️ Print / Save PDF
+  </button>
+</div>
+<div class="slips-container">
+  {cards_html}
+</div>
+</body>
+</html>"""
 

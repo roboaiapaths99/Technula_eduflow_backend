@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import date as dt_date, datetime, timezone
 from typing import List, Optional
 from pydantic import BaseModel
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, BackgroundTasks
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 
@@ -19,6 +19,7 @@ from models.school import SchoolDB
 from models.parent_student_db import ParentStudentDB
 from models.user_db import UserDB
 from models.audit_log_db import AuditLogDB
+from models.teacher_assignment_db import TeacherAssignmentDB
 from services.risk_engine import run_risk_evaluation
 from services.notification_service import (
     create_in_app_notification,
@@ -30,6 +31,92 @@ from auth.dependencies import require_role, get_current_user
 logger = logging.getLogger("api.attendance")
 
 router = APIRouter(prefix="/attendance", tags=["Attendance"])
+
+_ADMIN_WIDE_ATTENDANCE_ROLES = {
+    "superadmin",
+    "admin",
+    "principal",
+    "vice_principal",
+    "vice-principal",
+    "schooladmin",
+    "director",
+}
+
+
+def _get_authorized_attendance_classes(db: Session, user: UserDB) -> Optional[set[tuple[str, str]]]:
+    """
+    Resolve authorized (grade, section) pairs for daily attendance.
+    Returns None for school-wide roles (Admin, Principal, SuperAdmin).
+    SubjectTeacher assignments do NOT grant class-wide daily attendance access.
+    """
+    role_lower = (user.role or "").strip().lower()
+    if role_lower in _ADMIN_WIDE_ATTENDANCE_ROLES:
+        return None
+
+    if not user.school_id:
+        return set()
+
+    from models.school import SchoolDB
+    sch = db.query(SchoolDB).filter(SchoolDB.id == user.school_id).first()
+    ay = (sch.academic_year if sch and sch.academic_year else "2025-26").strip()
+
+    rows = (
+        db.query(TeacherAssignmentDB)
+        .filter(
+            TeacherAssignmentDB.school_id == user.school_id,
+            TeacherAssignmentDB.teacher_user_id == user.id,
+            TeacherAssignmentDB.academic_year == ay,
+            TeacherAssignmentDB.is_active == True,
+            func.lower(TeacherAssignmentDB.role_type) != "subjectteacher",
+        )
+        .all()
+    )
+    return {
+        (str(r.grade).strip(), str(r.section).strip())
+        for r in rows
+        if r.grade and r.section
+    }
+
+
+def _assert_class_attendance_authorized(db: Session, user: UserDB, grade: str, section: str) -> None:
+    """Raise HTTP 403 if the user is not authorized for the given class/section."""
+    authorized = _get_authorized_attendance_classes(db, user)
+    if authorized is None:
+        return
+    if (str(grade).strip(), str(section).strip()) not in authorized:
+        raise HTTPException(
+            status_code=403,
+            detail="You are not authorized to access attendance for this class and section.",
+        )
+
+
+@router.get("/authorized-classes")
+def get_authorized_attendance_classes(
+    user: UserDB = Depends(require_role(["Admin", "Teacher", "ClassTeacher", "SubjectTeacher"])),
+    db: Session = Depends(get_db),
+):
+    """Return the authenticated user's active authorized classes/sections for daily attendance."""
+    authorized = _get_authorized_attendance_classes(db, user)
+    if authorized is None:
+        rows = (
+            db.query(StudentDB.grade, StudentDB.section)
+            .filter(StudentDB.school_id == user.school_id, StudentDB.is_active == True)
+            .distinct()
+            .all()
+        )
+        classes = sorted(
+            [(str(g).strip(), str(s).strip()) for g, s in rows if g and s]
+        )
+        return {
+            "school_wide": True,
+            "classes": [{"grade": g, "section": s} for g, s in classes],
+        }
+
+    classes = sorted(authorized)
+    return {
+        "school_wide": False,
+        "classes": [{"grade": g, "section": s} for g, s in classes],
+    }
 
 
 class AttendanceMarkItem(BaseModel):
@@ -46,23 +133,50 @@ class BatchAttendanceRequest(BaseModel):
 @router.post("/batch")
 def mark_batch_attendance(
     req: BatchAttendanceRequest,
+    background_tasks: BackgroundTasks = None,
     user=Depends(require_role(["Admin", "Teacher", "ClassTeacher", "SubjectTeacher"])),
     db: Session = Depends(get_db),
 ):
     """Mark attendance for an entire class/section on a given date and alert absentees."""
+    if not user.school_id:
+        raise HTTPException(status_code=403, detail="User is not assigned to any school")
     school_id = str(user.school_id)  # SECURE: from JWT, not from request
+    authorized_classes = _get_authorized_attendance_classes(db, user)
+
+    if not req.records:
+        return {
+            "status": "success",
+            "date": req.date.isoformat(),
+            "created": 0,
+            "updated": 0,
+            "total_marked": 0,
+            "alerts_dispatched": 0,
+        }
+
+    # Atomic authorization check across ALL records before any DB write
+    student_ids = [item.student_id for item in req.records]
+    students_in_db = db.query(StudentDB).filter(StudentDB.id.in_(student_ids)).all()
+    students_by_id = {str(s.id): s for s in students_in_db}
+
+    for item in req.records:
+        student_check = students_by_id.get(str(item.student_id))
+        if not student_check or str(student_check.school_id) != school_id:
+            raise HTTPException(
+                status_code=403,
+                detail="Unauthorized: one or more students do not belong to your school.",
+            )
+        if authorized_classes is not None:
+            key = (str(student_check.grade).strip(), str(student_check.section).strip())
+            if key not in authorized_classes:
+                raise HTTPException(
+                    status_code=403,
+                    detail=f"You are not authorized to mark attendance for Class {student_check.grade}-{student_check.section}.",
+                )
+
     updated_count = 0
     created_count = 0
 
     for item in req.records:
-        # Verify student belongs to the same school
-        student_check = db.query(StudentDB).filter(
-            StudentDB.id == item.student_id,
-            StudentDB.school_id == school_id,
-        ).first()
-        if not student_check:
-            continue  # Skip students not belonging to this school
-
         existing = (
             db.query(AttendanceDB)
             .filter(
@@ -129,27 +243,55 @@ def mark_batch_attendance(
                 )
 
                 if parent_link and parent_link.parent_user_id:
-                    try:
-                        dispatch_multi_channel_notification(
-                            db=db,
-                            school_id=school_id,
-                            user_id=parent_link.parent_user_id,
-                            title="⚠️ Attendance Alert: Absent Today",
-                            message=msg_text,
-                            event_type="ATTENDANCE_ABSENT",
-                            phone=parent_phone,
-                            email=parent_user.email if parent_user else None,
-                            payload={
-                                "student_id": str(student.id),
-                                "student_name": student.name,
-                                "date": str(req.date),
-                                "screen": "attendance",
-                                "type": "ATTENDANCE"
-                            },
-                        )
+                    payload_data = {
+                        "student_id": str(student.id),
+                        "student_name": student.name,
+                        "date": str(req.date),
+                        "screen": "attendance",
+                        "type": "ATTENDANCE",
+                    }
+                    if background_tasks is not None:
+                        from db.session import SessionLocal
+                        p_uid = str(parent_link.parent_user_id)
+                        p_email = parent_user.email if parent_user else None
+
+                        def _bg_att_notify(
+                            uid=p_uid, ph=parent_phone, em=p_email, msg=msg_text, pl=payload_data
+                        ):
+                            bg_db = SessionLocal()
+                            try:
+                                dispatch_multi_channel_notification(
+                                    db=bg_db,
+                                    school_id=school_id,
+                                    user_id=uid,
+                                    title="⚠️ Attendance Alert: Absent Today",
+                                    message=msg,
+                                    event_type="ATTENDANCE_ABSENT",
+                                    phone=ph,
+                                    email=em,
+                                    payload=pl,
+                                )
+                            finally:
+                                bg_db.close()
+
+                        background_tasks.add_task(_bg_att_notify)
                         alerts_dispatched += 1
-                    except Exception as e:
-                        logger.warning(f"Failed to dispatch absentee notification: {e}")
+                    else:
+                        try:
+                            dispatch_multi_channel_notification(
+                                db=db,
+                                school_id=school_id,
+                                user_id=parent_link.parent_user_id,
+                                title="⚠️ Attendance Alert: Absent Today",
+                                message=msg_text,
+                                event_type="ATTENDANCE_ABSENT",
+                                phone=parent_phone,
+                                email=parent_user.email if parent_user else None,
+                                payload=payload_data,
+                            )
+                            alerts_dispatched += 1
+                        except Exception as e:
+                            logger.warning(f"Failed to dispatch absentee notification: {e}")
                 elif parent_phone:
                     try:
                         send_whatsapp_message(
@@ -239,6 +381,9 @@ def get_previous_session_attendance(
     Finds the most recent attendance session date strictly before `before_date`
     for the given school, grade, and section, and returns the status/reason for each student.
     """
+    if not user.school_id:
+        raise HTTPException(status_code=403, detail="User is not assigned to any school")
+    _assert_class_attendance_authorized(db, user, grade, section)
     school_id = str(user.school_id)
     if not before_date:
         before_date = dt_date.today()
@@ -309,6 +454,9 @@ def get_class_attendance_sheet(
     Get student roster for a class with their attendance status on `date`.
     If no status marked yet, status defaults to null (ready for marking).
     """
+    if not user.school_id:
+        raise HTTPException(status_code=403, detail="User is not assigned to any school")
+    _assert_class_attendance_authorized(db, user, grade, section)
     school_id = str(user.school_id)
 
     students = (
@@ -390,9 +538,10 @@ def get_student_attendance(
             if not link and user.school_id and str(student.school_id) != str(user.school_id):
                 raise HTTPException(status_code=403, detail="You do not have access to this student's records")
         else:
-            # For school staff: ensure student belongs to user's school
-            if user.school_id and str(student.school_id) != str(user.school_id):
+            # For school staff: ensure student belongs to user's school and authorized class
+            if not user.school_id or str(student.school_id) != str(user.school_id):
                 raise HTTPException(status_code=403, detail="Student does not belong to your school")
+            _assert_class_attendance_authorized(db, user, student.grade or "", student.section or "")
 
     records = (
         db.query(AttendanceDB)
@@ -436,12 +585,12 @@ def send_attendance_warning(
     Dispatches WhatsApp and in-app warning notification to the student's parents
     regarding low/critical attendance.
     """
-    student = db.query(StudentDB).filter(
-        StudentDB.id == student_id,
-        StudentDB.school_id == user.school_id,
-    ).first()
+    student = db.query(StudentDB).filter(StudentDB.id == student_id).first()
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
+    if not user.school_id or str(student.school_id) != str(user.school_id):
+        raise HTTPException(status_code=403, detail="Student does not belong to your school")
+    _assert_class_attendance_authorized(db, user, student.grade or "", student.section or "")
 
     school = db.query(SchoolDB).filter(SchoolDB.id == student.school_id).first()
     school_name = school.name if school else "School Administration"
@@ -522,12 +671,14 @@ def update_attendance_record(
     db: Session = Depends(get_db),
 ):
     """Correct an existing attendance entry (status or reason) and track who changed it."""
-    att = db.query(AttendanceDB).filter(
-        AttendanceDB.id == attendance_id,
-        AttendanceDB.school_id == user.school_id,
-    ).first()
+    att = db.query(AttendanceDB).filter(AttendanceDB.id == attendance_id).first()
     if not att:
         raise HTTPException(status_code=404, detail="Attendance record not found")
+    if not user.school_id or str(att.school_id) != str(user.school_id):
+        raise HTTPException(status_code=403, detail="Attendance record does not belong to your school")
+    student = db.query(StudentDB).filter(StudentDB.id == att.student_id).first()
+    if student:
+        _assert_class_attendance_authorized(db, user, student.grade or "", student.section or "")
 
     old_status = att.status
     old_reason = att.reason
@@ -572,12 +723,11 @@ def delete_attendance_record(
     db: Session = Depends(get_db),
 ):
     """Admin-only deletion of an invalid attendance entry with compliance audit log."""
-    att = db.query(AttendanceDB).filter(
-        AttendanceDB.id == attendance_id,
-        AttendanceDB.school_id == user.school_id,
-    ).first()
+    att = db.query(AttendanceDB).filter(AttendanceDB.id == attendance_id).first()
     if not att:
         raise HTTPException(status_code=404, detail="Attendance record not found")
+    if not user.school_id or str(att.school_id) != str(user.school_id):
+        raise HTTPException(status_code=403, detail="Attendance record does not belong to your school")
 
     audit = AuditLogDB(
         school_id=user.school_id,

@@ -84,17 +84,9 @@ def upload_bytes(
                     **extra_args,
                 )
 
-                if settings.R2_PUBLIC_URL_PREFIX:
-                    s3_url = f"{settings.R2_PUBLIC_URL_PREFIX.rstrip('/')}/{unique_key}"
-                elif settings.effective_s3_endpoint_url:
-                    s3_url = f"{settings.effective_s3_endpoint_url.rstrip('/')}/{bucket}/{unique_key}"
-                else:
-                    region = settings.AWS_REGION or "us-east-1"
-                    s3_url = f"https://{bucket}.s3.{region}.amazonaws.com/{unique_key}"
-
-                logger.info(f"[Storage] Successfully uploaded to R2/S3: {s3_url}")
+                logger.info(f"[Storage] Successfully uploaded to R2/S3: {unique_key}")
                 return {
-                    "url": s3_url,
+                    "url": f"/upload/asset/{unique_key}",
                     "storage": "r2" if (settings.effective_s3_endpoint_url and "r2.cloudflarestorage.com" in settings.effective_s3_endpoint_url) else "s3",
                     "filename": original_filename,
                     "size": len(data),
@@ -123,6 +115,30 @@ def upload_bytes(
         "content_type": content_type,
         "key": f"{subfolder}/{local_filename}",
     }
+
+
+def fetch_asset_bytes(asset_key: str) -> tuple[Optional[bytes], Optional[str]]:
+    """Retrieve asset bytes and content-type from R2/S3 or local static storage."""
+    clean_key = (asset_key or "").lstrip("/").replace("..", "")
+    if not clean_key:
+        return None, None
+
+    if is_s3_configured() and settings.effective_s3_bucket:
+        try:
+            s3 = get_s3_client()
+            if s3:
+                obj = s3.get_object(Bucket=settings.effective_s3_bucket, Key=clean_key)
+                return obj["Body"].read(), obj.get("ContentType")
+        except Exception as e:
+            logger.warning(f"[Storage] R2/S3 fetch failed for {clean_key}: {e}")
+
+    local_path = (LOCAL_STATIC_DIR / clean_key).resolve()
+    if str(local_path).startswith(str(LOCAL_STATIC_DIR.resolve())) and local_path.is_file():
+        import mimetypes
+        mime, _ = mimetypes.guess_type(str(local_path))
+        return local_path.read_bytes(), mime
+
+    return None, None
 
 
 def test_storage_connection() -> Dict[str, Any]:

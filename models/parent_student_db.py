@@ -17,6 +17,11 @@ class ParentStudentDB(Base):
     relation = Column(String(50), default="Guardian", nullable=False)  # Father, Mother, Guardian
     is_primary = Column(Boolean, default=False, nullable=False)
     is_verified = Column(Boolean, default=True, nullable=False)  # OTP/Admin verified
+    status = Column(String(30), default="approved", nullable=False)  # pending | approved | rejected | revoked
+    request_reason = Column(String(400), nullable=True)
+    rejection_reason = Column(String(400), nullable=True)
+    reviewed_by = Column(GUID, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    reviewed_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
 
     __table_args__ = (

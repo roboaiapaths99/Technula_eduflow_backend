@@ -16,7 +16,10 @@ from .teacher_feedback import TeacherFeedback  # noqa: F401
 from .school_payment_config_db import SchoolPaymentConfigDB  # noqa: F401
 from .fee_structure_db import FeeStructureDB  # noqa: F401
 from .fee_payment_db import FeePaymentDB  # noqa: F401
+from .student_fee_assignment_db import StudentFeeAssignmentDB  # noqa: F401
+from .student_concession_db import StudentConcessionDB  # noqa: F401
 from .timetable_db import TimetableSlotDB  # noqa: F401
+from .timetable_substitution_db import TimetableSubstitutionDB  # noqa: F401
 from .school_calendar_db import SchoolCalendarEventDB  # noqa: F401
 from .leave_request_db import LeaveRequestDB  # noqa: F401
 from .homework_db import HomeworkDB, HomeworkSubmissionDB  # noqa: F401
@@ -37,3 +40,6 @@ from .gallery_db import GalleryAlbumDB, GalleryPhotoDB  # noqa: F401
 from .activity_db import ActivityDB  # noqa: F401
 from .profile_change_request_db import ProfileChangeRequestDB  # noqa: F401
 from .otp_token_db import OtpTokenDB  # noqa: F401
+from .curriculum_level_db import CurriculumLevelDB  # noqa: F401
+from .timetable_version_db import TimetableVersionDB  # noqa: F401
+from .exam_paper_db import ExamPaperDB  # noqa: F401

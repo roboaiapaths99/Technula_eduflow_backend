@@ -22,7 +22,11 @@ RATE_LIMIT_RULES = [
     RateLimitRule(prefix="/auth/login", max_requests=10, window_seconds=60),
     RateLimitRule(prefix="/auth/superadmin/send-otp", max_requests=5, window_seconds=60),
     RateLimitRule(prefix="/auth/parent/send-otp", max_requests=5, window_seconds=60),
+    RateLimitRule(prefix="/auth/parent/onboarding/send-otp", max_requests=5, window_seconds=60),
+    RateLimitRule(prefix="/auth/parent/onboarding/link-code", max_requests=10, window_seconds=60),
+    RateLimitRule(prefix="/auth/parent/onboarding/request-access", max_requests=10, window_seconds=60),
     RateLimitRule(prefix="/auth/forgot-password", max_requests=5, window_seconds=60),
+    RateLimitRule(prefix="/auth/verify-recovery-code", max_requests=10, window_seconds=60),
     RateLimitRule(prefix="/auth/reset-password", max_requests=10, window_seconds=60),
 ]
 

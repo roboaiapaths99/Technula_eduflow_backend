@@ -55,9 +55,29 @@ def create_in_app_notification(
         )
         db.add(notif)
         db.commit()
+        db.refresh(notif)
     except Exception as e:
         db.rollback()
         return None
+
+    # Real-time WebSocket push to connected user sessions (web & mobile)
+    try:
+        from services.websocket_manager import manager
+        manager.dispatch_sync(manager.send_to_user(str(user_id), {
+            "type": "NEW_NOTIFICATION",
+            "notification": {
+                "id": str(notif.id),
+                "title": title,
+                "message": message,
+                "event_type": event_type,
+                "payload_json": notif.payload_json,
+                "status": notif.status,
+                "created_at": notif.created_at.isoformat() if notif.created_at else datetime.now(timezone.utc).isoformat(),
+                "read_at": None,
+            },
+        }))
+    except Exception:
+        pass
 
     # Log to MongoDB
     log_mongo_document("notifications", {

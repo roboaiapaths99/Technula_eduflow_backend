@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import logging
 from sqlalchemy import create_engine
+from sqlalchemy.pool import NullPool
 from sqlalchemy.orm import sessionmaker
 from core.config import settings
 
@@ -21,8 +22,9 @@ if "postgresql" in database_url:
         # Test connection briefly
         test_engine = create_engine(
             norm_url,
-            pool_size=5,
-            max_overflow=5,
+            pool_size=25,
+            max_overflow=35,
+            pool_timeout=30,
             pool_pre_ping=True,
             connect_args={"connect_timeout": 3}
         )
@@ -36,24 +38,28 @@ if "postgresql" in database_url:
         )
         engine = create_engine(
             f"sqlite:///{SQLITE_PATH}",
-            connect_args={"check_same_thread": False},
+            poolclass=NullPool,
+            connect_args={"check_same_thread": False, "timeout": 30},
         )
 else:
     engine = create_engine(
         database_url,
-        connect_args={"check_same_thread": False} if "sqlite" in database_url else {},
+        poolclass=NullPool if "sqlite" in database_url else None,
+        connect_args={"check_same_thread": False, "timeout": 30} if "sqlite" in database_url else {},
     )
 
 from sqlalchemy import event
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 
-# Ensure SQLite enables foreign keys
+# Ensure SQLite enables foreign keys, WAL mode, and busy timeout
 @event.listens_for(engine, "connect")
 def set_sqlite_pragma(dbapi_connection, connection_record):
     if "sqlite" in str(engine.url):
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA busy_timeout=30000")
         cursor.close()
 
 

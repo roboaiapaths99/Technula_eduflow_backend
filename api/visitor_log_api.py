@@ -13,6 +13,7 @@ from models.visitor_log_db import VisitorLogDB
 from models.student_db import StudentDB
 from models.user_db import UserDB
 from auth.dependencies import get_current_user, require_role
+from core.sanitizer import validate_phone, validate_full_name
 
 router = APIRouter(prefix="/visitors", tags=["Visitor Logs"])
 
@@ -24,8 +25,8 @@ def log_visitor_entry(
     user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "Staff", "Security", "GateStaff"])),
     db: Session = Depends(get_db),
 ):
-    visitor_name = payload.get("visitor_name", "").strip()
-    visitor_phone = payload.get("visitor_phone", "").strip()
+    visitor_name = validate_full_name(payload.get("visitor_name"), field_name="Visitor Name")
+    visitor_phone = validate_phone(payload.get("visitor_phone"), required=True, field_name="Visitor Mobile Number")
     purpose = payload.get("purpose", "guest_meeting")
     person_to_meet = payload.get("person_to_meet", "").strip()
     id_proof_type = payload.get("id_proof_type")
@@ -36,8 +37,7 @@ def log_visitor_entry(
     gate_name = payload.get("gate_name", "Main Gate")
     notes = payload.get("notes")
 
-    if not visitor_name or not visitor_phone:
-        raise HTTPException(status_code=400, detail="Visitor name and phone number are required.")
+    # Validated above by validate_full_name and validate_phone
 
     log = VisitorLogDB(
         school_id=user.school_id,

@@ -11,6 +11,7 @@ Handles:
 from __future__ import annotations
 import csv
 import io
+import json
 import uuid
 import logging
 from datetime import date, datetime, timezone
@@ -18,6 +19,7 @@ from typing import List, Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, HTTPException, Depends, UploadFile, File, Response
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 
 from db.session import get_db
 from models.school import SchoolDB
@@ -27,6 +29,7 @@ from models.subject import Subject
 from models.user_db import UserDB
 from models.parent_student_db import ParentStudentDB
 from models.teacher_assignment_db import TeacherAssignmentDB
+from models.curriculum_level_db import CurriculumLevelDB, ensure_default_curriculum_levels
 from models.parent_link_code_db import ParentLinkCodeDB, _generate_link_code
 from models.subscription_plan_db import SubscriptionPlanDB, PLAN_QUOTAS
 from auth.dependencies import require_role
@@ -105,13 +108,22 @@ def admin_list_users(
     search: Optional[str] = None,
     page: Optional[int] = None,
     limit: Optional[int] = None,
+    include_inactive: bool = False,
     user=Depends(require_role(["Admin"])),
     db: Session = Depends(get_db),
 ):
-    """List school users with optional search and pagination."""
+    """List school users with optional search, active/inactive filtering, and pagination."""
     q = db.query(UserDB).filter(UserDB.school_id == user.school_id)
+    if not include_inactive:
+        q = q.filter(UserDB.is_active == True, UserDB.deleted_at.is_(None))
     if role:
-        q = q.filter(UserDB.role == role)
+        role_tokens = [r.strip() for r in str(role).split(",") if r.strip()]
+        if len(role_tokens) == 1 and role_tokens[0].lower() in {"faculty", "teaching", "teachingfaculty"}:
+            q = q.filter(UserDB.role.in_(["Teacher", "ClassTeacher", "SubjectTeacher"]))
+        elif len(role_tokens) == 1:
+            q = q.filter(UserDB.role == role_tokens[0])
+        elif len(role_tokens) > 1:
+            q = q.filter(UserDB.role.in_(role_tokens))
     if search:
         term = f"%{search.strip()}%"
         q = q.filter(UserDB.full_name.ilike(term) | UserDB.email.ilike(term) | UserDB.phone.ilike(term))
@@ -119,23 +131,69 @@ def admin_list_users(
     total = q.count()
     q = q.order_by(UserDB.full_name.asc())
 
+    def _serialize_user(u: UserDB, assign_map: dict) -> dict:
+        return {
+            "id": str(u.id),
+            "email": u.email,
+            "name": u.full_name,
+            "full_name": u.full_name,
+            "phone": u.phone,
+            "role": u.role,
+            "is_active": u.is_active and (getattr(u, "deleted_at", None) is None),
+            "deleted_at": u.deleted_at.isoformat() if getattr(u, "deleted_at", None) else None,
+            "updated_at": u.updated_at.isoformat() if getattr(u, "updated_at", None) else (u.created_at.isoformat() if getattr(u, "created_at", None) else None),
+            "must_reset_password": getattr(u, "must_reset_password", False),
+            "permissions": u.permissions if hasattr(u, "permissions") else {},
+            "assignments": assign_map.get(str(u.id), []),
+        }
+
+    def _build_assign_map(user_rows: list[UserDB]) -> dict:
+        uids = [u.id for u in user_rows]
+        if not uids:
+            return {}
+        assigns = (
+            db.query(TeacherAssignmentDB)
+            .filter(
+                TeacherAssignmentDB.school_id == user.school_id,
+                TeacherAssignmentDB.teacher_user_id.in_(uids),
+                TeacherAssignmentDB.is_active == True,
+            )
+            .all()
+        )
+        subj_ids = {a.subject_id for a in assigns if a.subject_id}
+        lvl_ids = {a.curriculum_level_id for a in assigns if a.curriculum_level_id}
+        subj_map = {
+            str(s.id): s.name
+            for s in db.query(Subject).filter(Subject.id.in_(subj_ids)).all()
+        } if subj_ids else {}
+        lvl_map = {
+            str(l.id): l.name
+            for l in db.query(CurriculumLevelDB).filter(CurriculumLevelDB.id.in_(lvl_ids)).all()
+        } if lvl_ids else {}
+
+        amap: dict[str, list] = {}
+        for a in assigns:
+            amap.setdefault(str(a.teacher_user_id), []).append({
+                "id": str(a.id),
+                "academic_year": a.academic_year or "2025-26",
+                "curriculum_level_id": str(a.curriculum_level_id) if a.curriculum_level_id else None,
+                "level_name": lvl_map.get(str(a.curriculum_level_id)) if a.curriculum_level_id else None,
+                "grade": a.grade,
+                "section": a.section,
+                "stream": a.stream,
+                "role_type": a.role_type,
+                "subject_id": str(a.subject_id) if a.subject_id else None,
+                "subject_name": subj_map.get(str(a.subject_id)) if a.subject_id else None,
+                "is_active": bool(a.is_active),
+            })
+        return amap
+
     if page is not None:
         eff_limit = limit or 20
         offset = (page - 1) * eff_limit
         rows = q.offset(offset).limit(eff_limit).all()
-        items = [
-            {
-                "id": str(u.id),
-                "email": u.email,
-                "full_name": u.full_name,
-                "phone": u.phone,
-                "role": u.role,
-                "is_active": u.is_active,
-                "must_reset_password": getattr(u, "must_reset_password", False),
-                "permissions": u.permissions if hasattr(u, "permissions") else {},
-            }
-            for u in rows
-        ]
+        amap = _build_assign_map(rows)
+        items = [_serialize_user(u, amap) for u in rows]
         return {
             "items": items,
             "total": total,
@@ -145,19 +203,8 @@ def admin_list_users(
         }
 
     rows = q.all()
-    return [
-        {
-            "id": str(u.id),
-            "email": u.email,
-            "full_name": u.full_name,
-            "phone": u.phone,
-            "role": u.role,
-            "is_active": u.is_active,
-            "must_reset_password": getattr(u, "must_reset_password", False),
-            "permissions": u.permissions if hasattr(u, "permissions") else {},
-        }
-        for u in rows
-    ]
+    amap = _build_assign_map(rows)
+    return [_serialize_user(u, amap) for u in rows]
 
 
 @router.get("/roles")
@@ -188,6 +235,43 @@ def admin_get_available_roles(
     return {"roles": all_roles, "standard_roles": standard_roles}
 
 
+def _create_faculty_user(
+    db: Session,
+    school_id,
+    full_name: str,
+    email: str,
+    phone: Optional[str],
+    role: str,
+    password: str,
+    permissions: Optional[dict] = None,
+) -> UserDB:
+    """Common faculty/staff creation service shared by manual Add Faculty and CSV Bulk Import."""
+    from models.user_db import DEFAULT_STAFF_PERMISSIONS
+
+    clean_role = (role or "Teacher").strip()
+    perms_input = permissions or {}
+    if clean_role.lower() == "admin":
+        perms_final = {k: True for k in DEFAULT_STAFF_PERMISSIONS}
+    else:
+        perms_final = {**DEFAULT_STAFF_PERMISSIONS, **perms_input}
+
+    new_u = UserDB(
+        school_id=school_id,
+        email=email.strip().lower(),
+        password_hash=hash_password(password),
+        full_name=full_name.strip(),
+        phone=phone,
+        role=clean_role,
+        is_active=True,
+        email_verified=True,
+        must_reset_password=True,
+        permissions_json=json.dumps(perms_final),
+    )
+    db.add(new_u)
+    db.flush()
+    return new_u
+
+
 @router.post("/users")
 def admin_create_user(
     payload: dict,
@@ -198,8 +282,10 @@ def admin_create_user(
     raw_email = (payload.get("email") or "").strip().lower()
     email = validate_email(raw_email, field_name="Staff Email")
     password = payload.get("password") or "School@123"
+    if len(str(password)) < 6:
+        raise HTTPException(status_code=400, detail="Initial password must be at least 6 characters.")
     role = (payload.get("role") or "Teacher").strip()
-    full_name = validate_full_name(payload.get("full_name"), field_name="Staff Full Name")
+    full_name = validate_full_name(payload.get("full_name") or payload.get("name"), field_name="Staff Full Name")
     raw_phone = (payload.get("phone") or "").strip() or None
     phone = validate_phone(raw_phone, required=False, field_name="Staff Phone Number") if raw_phone else None
     if role.lower() == "superadmin":
@@ -214,6 +300,8 @@ def admin_create_user(
         current_staff = db.query(UserDB).filter(
             UserDB.school_id == user.school_id,
             UserDB.role != "Parent",
+            UserDB.is_active == True,
+            UserDB.deleted_at.is_(None),
         ).count()
 
         if current_staff >= max_staff:
@@ -222,32 +310,20 @@ def admin_create_user(
                 detail=f"Staff limit reached ({current_staff}/{max_staff}). Please upgrade your subscription plan to add more staff.",
             )
 
-    existing = db.query(UserDB).filter(UserDB.email == email).first()
+    existing = db.query(UserDB).filter(func.lower(UserDB.email) == email).first()
     if existing:
         raise HTTPException(status_code=400, detail="A user with this email already exists")
 
-    # Build permissions from payload or use defaults
-    import json as _json
-    from models.user_db import DEFAULT_STAFF_PERMISSIONS
-    perms = payload.get("permissions") or {}
-    if role.lower() == "admin":
-        perms_final = {k: True for k in DEFAULT_STAFF_PERMISSIONS}
-    else:
-        perms_final = {**DEFAULT_STAFF_PERMISSIONS, **perms}
-
-    new_u = UserDB(
+    new_u = _create_faculty_user(
+        db=db,
         school_id=user.school_id,
-        email=email,
-        password_hash=hash_password(password),
         full_name=full_name,
+        email=email,
         phone=phone,
         role=role,
-        is_active=True,
-        email_verified=True,
-        must_reset_password=True,  # Force password change on first login
-        permissions_json=_json.dumps(perms_final),
+        password=password,
+        permissions=payload.get("permissions") or {},
     )
-    db.add(new_u)
     db.commit()
     db.refresh(new_u)
 
@@ -287,7 +363,7 @@ def admin_create_user(
             "phone": new_u.phone,
             "is_active": new_u.is_active,
             "must_reset_password": True,
-            "permissions": perms_final,
+            "permissions": new_u.permissions,
         },
     }
 
@@ -307,10 +383,24 @@ def admin_update_user(
     if not target:
         raise HTTPException(status_code=404, detail="User not found in your school")
 
-    if "full_name" in payload and payload["full_name"]:
-        target.full_name = payload["full_name"].strip()
+    raw_name = payload.get("full_name") or payload.get("name")
+    if raw_name:
+        target.full_name = validate_full_name(raw_name, field_name="Staff Full Name")
+    if "email" in payload and payload["email"]:
+        new_email = validate_email(payload["email"], field_name="Staff Email")
+        if new_email != (target.email or "").lower():
+            dup = db.query(UserDB).filter(func.lower(UserDB.email) == new_email, UserDB.id != target.id).first()
+            if dup:
+                raise HTTPException(status_code=400, detail="A user with this email already exists")
+            target.email = new_email
     if "phone" in payload:
-        target.phone = (payload["phone"] or "").strip() or None
+        raw_phone = (payload["phone"] or "").strip() or None
+        target.phone = validate_phone(raw_phone, required=False, field_name="Staff Phone Number") if raw_phone else None
+    if "password" in payload and payload["password"]:
+        if len(str(payload["password"])) < 6:
+            raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+        target.password_hash = hash_password(str(payload["password"]))
+        target.must_reset_password = True
     if "role" in payload and payload["role"]:
         new_role = payload["role"].strip()
         if new_role.lower() == "superadmin":
@@ -459,9 +549,14 @@ def admin_delete_user(
     user=Depends(require_role(["Admin"])),
     db: Session = Depends(get_db),
 ):
-    """Admin deletes or deactivates a user from their school."""
+    """
+    Soft-deactivate a faculty/staff account within the admin's school:
+    - Preserves historical attendance, marks, and audit records
+    - Revokes active permissions, teaching assignments, and sessions
+    - Prevents deactivating self or the last active school administrator
+    """
     if str(user.id) == user_id:
-        raise HTTPException(status_code=400, detail="Cannot delete your own admin account")
+        raise HTTPException(status_code=400, detail="Cannot deactivate your own admin account")
 
     target = db.query(UserDB).filter(
         UserDB.id == user_id,
@@ -470,10 +565,109 @@ def admin_delete_user(
     if not target:
         raise HTTPException(status_code=404, detail="User not found in your school")
 
-    db.delete(target)
-    db.commit()
+    if (target.role or "").strip().lower() == "admin":
+        active_admins = db.query(UserDB).filter(
+            UserDB.school_id == user.school_id,
+            func.lower(UserDB.role) == "admin",
+            UserDB.is_active == True,
+            UserDB.deleted_at.is_(None),
+        ).count()
+        if active_admins <= 1:
+            raise HTTPException(status_code=400, detail="Cannot deactivate the final active school administrator.")
 
-    return {"status": "ok", "message": "User deleted successfully"}
+    import json as _json
+    from models.audit_log_db import AuditLogDB
+
+    try:
+        target.is_active = False
+        target.deleted_at = datetime.now(timezone.utc)
+        target.updated_by = user.id
+        target.permissions_json = _json.dumps({})
+
+        # Revoke active teaching assignments
+        db.query(TeacherAssignmentDB).filter(
+            TeacherAssignmentDB.school_id == user.school_id,
+            TeacherAssignmentDB.teacher_user_id == target.id,
+        ).delete(synchronize_session=False)
+
+        db.add(AuditLogDB(
+            school_id=user.school_id,
+            user_id=user.id,
+            user_email=getattr(user, "email", None),
+            action="user.deactivate",
+            resource_type="user",
+            resource_id=str(target.id),
+            details={"target_email": target.email, "target_role": target.role},
+        ))
+        db.commit()
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Failed to deactivate user: {str(e)}")
+
+    return {"status": "ok", "message": f"Staff account {target.full_name or target.email} deactivated successfully."}
+
+
+@router.post("/users/{user_id}/revoke-permissions")
+def admin_revoke_user_permissions(
+    user_id: str,
+    payload: Optional[dict] = None,
+    user=Depends(require_role(["Admin"])),
+    db: Session = Depends(get_db),
+):
+    """Revoke specified (or all) feature permissions for a staff account without deactivating the account."""
+    target = db.query(UserDB).filter(
+        UserDB.id == user_id,
+        UserDB.school_id == user.school_id,
+    ).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found in your school")
+
+    import json as _json
+    from models.audit_log_db import AuditLogDB
+
+    payload = payload or {}
+    keys_to_revoke = payload.get("permission_keys")
+    current_perms = target.permissions if hasattr(target, "permissions") else {}
+    if isinstance(keys_to_revoke, list) and keys_to_revoke:
+        for k in keys_to_revoke:
+            current_perms[k] = False
+    else:
+        current_perms = {k: False for k in current_perms}
+
+    target.permissions_json = _json.dumps(current_perms)
+    target.updated_by = user.id
+    db.add(AuditLogDB(
+        school_id=user.school_id,
+        user_id=user.id,
+        user_email=getattr(user, "email", None),
+        action="user.revoke_permissions",
+        resource_type="user",
+        resource_id=str(target.id),
+        details={"revoked_keys": keys_to_revoke or "ALL"},
+    ))
+    db.commit()
+    return {"status": "ok", "message": "Permissions revoked successfully.", "permissions": current_perms}
+
+
+@router.post("/users/{user_id}/reactivate")
+def admin_reactivate_user(
+    user_id: str,
+    user=Depends(require_role(["Admin"])),
+    db: Session = Depends(get_db),
+):
+    """Reactivate a previously deactivated staff account within the school."""
+    target = db.query(UserDB).filter(
+        UserDB.id == user_id,
+        UserDB.school_id == user.school_id,
+    ).first()
+    if not target:
+        raise HTTPException(status_code=404, detail="User not found in your school")
+
+    target.is_active = True
+    target.deleted_at = None
+    target.updated_by = user.id
+    db.commit()
+    return {"status": "ok", "message": f"Account {target.full_name or target.email} reactivated."}
 
 
 # ─────────────────────────────────────────
@@ -626,12 +820,13 @@ def admin_create_student(
     user=Depends(require_role(["Admin"])),
     db: Session = Depends(get_db),
 ):
-    raw_name = (payload.get("name") or "").strip()
+    raw_name = str(payload.get("name") or "").strip()
     name = validate_full_name(raw_name, field_name="Student Name")
-    admission_no = (payload.get("admission_no") or "").strip()
-    grade = (payload.get("grade") or "").strip()
-    section = (payload.get("section") or "").strip().upper()
-    roll_no = (payload.get("roll_no") or "").strip() or None
+    admission_no = str(payload.get("admission_no") or "").strip()
+    grade = str(payload.get("grade") or "").strip()
+    section = str(payload.get("section") or "").strip().upper()
+    raw_roll = payload.get("roll_no")
+    roll_no = (str(raw_roll).strip() or None) if raw_roll is not None else None
     gender = payload.get("gender") or "Male"
 
     # Profile & Health Details
@@ -1228,6 +1423,28 @@ def admin_download_faculty_csv_template():
     )
 
 
+_FACULTY_ROLE_MAP = {
+    "teacher": "Teacher",
+    "classteacher": "ClassTeacher",
+    "class teacher": "ClassTeacher",
+    "class_teacher": "ClassTeacher",
+    "subjectteacher": "SubjectTeacher",
+    "subject teacher": "SubjectTeacher",
+    "subject_teacher": "SubjectTeacher",
+    "staff": "Staff",
+    "accountant": "Accountant",
+    "librarian": "Librarian",
+    "counselor": "Counselor",
+    "admin": "Admin",
+    "principal": "Principal",
+}
+
+
+def _normalize_faculty_role(raw_role: str) -> Optional[str]:
+    key = " ".join((raw_role or "Teacher").strip().lower().split())
+    return _FACULTY_ROLE_MAP.get(key)
+
+
 @router.post("/faculty/bulk-preview")
 def admin_bulk_preview_faculty(
     payload: dict,
@@ -1236,13 +1453,14 @@ def admin_bulk_preview_faculty(
 ):
     """
     Stage 1: Dry-run validation of faculty/staff rows without writing to DB.
-    Validates required fields, email format and uniqueness, phone numbers, and checks Staff Quota.
+    Validates required fields, email format/uniqueness, phone numbers, roles,
+    class/section assignments, ClassTeacher conflicts, and active Staff Quota.
     """
     rows = payload.get("rows", [])
     if not rows:
         raise HTTPException(status_code=400, detail="No rows provided for validation")
 
-    # Fetch Staff Subscription Quota
+    # Fetch active Staff Subscription Quota
     sub = db.query(SubscriptionPlanDB).filter(
         SubscriptionPlanDB.school_id == user.school_id
     ).first()
@@ -1250,51 +1468,82 @@ def admin_bulk_preview_faculty(
     current_staff = db.query(UserDB).filter(
         UserDB.school_id == user.school_id,
         UserDB.role != "Parent",
+        UserDB.is_active == True,
+        UserDB.deleted_at.is_(None),
     ).count()
     available_slots = max(0, max_staff - current_staff)
 
-    existing_emails = set(
-        em[0].lower() for em in db.query(UserDB.email).all() if em[0]
-    )
+    existing_users_by_email = {
+        u.email.lower(): u
+        for u in db.query(UserDB).filter(UserDB.email.isnot(None)).all()
+    }
+    existing_class_teachers = {
+        (str(a.grade).strip().upper(), str(a.section).strip().upper())
+        for a in db.query(TeacherAssignmentDB).filter(
+            TeacherAssignmentDB.school_id == user.school_id,
+            func.lower(TeacherAssignmentDB.role_type) == "classteacher",
+        ).all()
+    }
 
     seen_in_batch = set()
+    batch_class_teachers = set()
     valid_rows = []
     errors = []
 
+    school_obj = db.query(SchoolDB).filter(SchoolDB.id == user.school_id).first()
+    default_ay = (school_obj.academic_year if school_obj and school_obj.academic_year else "2025-26")
+    school_levels = ensure_default_curriculum_levels(db, user.school_id)
+    levels_by_code = {l.level_code.upper(): l for l in school_levels}
+    levels_by_name = {l.name.strip().lower(): l for l in school_levels}
+    subjects_by_name = {
+        " ".join(s.name.strip().split()).lower(): s
+        for s in db.query(Subject).filter(Subject.school_id == user.school_id, Subject.is_active == True).all()
+    }
+
     for idx, row in enumerate(rows):
         row_num = idx + 1
-        raw_name = str(row.get("full_name") or row.get("name") or "").strip()
-        raw_email = str(row.get("email") or "").strip().lower()
-        raw_phone = str(row.get("phone") or row.get("contact") or row.get("mobile") or "").strip()
-        raw_role = str(row.get("role") or row.get("designation") or "Teacher").strip()
-        assigned_grade = str(row.get("assigned_grade") or row.get("grade") or "").strip()
-        assigned_section = str(row.get("assigned_section") or row.get("section") or "").strip().upper()
-        subject_name = str(row.get("subject_name") or row.get("subject") or "").strip()
+        # Strip BOM if any key still has it
+        clean_row = {str(k).lstrip("\ufeff").strip().lower(): v for k, v in (row or {}).items()}
+        raw_name = str(clean_row.get("full_name") or clean_row.get("name") or "").strip()
+        raw_email = str(clean_row.get("email") or "").strip().lower()
+        raw_phone = str(clean_row.get("phone") or clean_row.get("contact") or clean_row.get("mobile") or "").strip()
+        raw_role = str(clean_row.get("role") or clean_row.get("designation") or "Teacher").strip()
+        assigned_grade = str(clean_row.get("assigned_grade") or clean_row.get("grade") or "").strip()
+        assigned_section = str(clean_row.get("assigned_section") or clean_row.get("section") or "").strip().upper()
+        subject_name = " ".join(str(clean_row.get("subject_name") or clean_row.get("subject") or "").strip().split())
+        raw_level = str(clean_row.get("curriculum_level") or clean_row.get("level") or "").strip()
+        row_ay = str(clean_row.get("academic_year") or default_ay).strip() or default_ay
 
-        row_errors = []
+        field_errors = []
 
         # Validate Name
         try:
             full_name = validate_full_name(raw_name, field_name="Faculty Full Name")
         except HTTPException as he:
-            row_errors.append(he.detail)
+            field_errors.append({"field": "full_name", "reason": he.detail})
             full_name = raw_name
 
         # Validate Email
+        email = raw_email
         if not raw_email:
-            row_errors.append("Email address is required")
+            field_errors.append({"field": "email", "reason": "Email address is required"})
         else:
             try:
                 email = validate_email(raw_email, field_name="Faculty Email")
-                if email in existing_emails:
-                    row_errors.append(f"Email '{email}' is already registered in the system")
+                if email in existing_users_by_email:
+                    existing_u = existing_users_by_email[email]
+                    if str(existing_u.school_id) != str(user.school_id):
+                        field_errors.append({"field": "email", "reason": f"Email '{email}' belongs to another institution"})
+                    elif not existing_u.is_active or existing_u.deleted_at is not None:
+                        field_errors.append({"field": "email", "reason": f"Email '{email}' belongs to a deactivated staff account; reactivate it in Staff & Permissions instead"})
+                    else:
+                        field_errors.append({"field": "email", "reason": f"Email '{email}' is already registered in your school"})
                 elif email in seen_in_batch:
-                    row_errors.append(f"Duplicate email '{email}' in this import file")
+                    field_errors.append({"field": "email", "reason": f"Duplicate email '{email}' in this import file"})
                 else:
                     seen_in_batch.add(email)
             except HTTPException as he:
-                row_errors.append(he.detail)
-                email = raw_email
+                field_errors.append({"field": "email", "reason": he.detail})
 
         # Validate Phone
         phone = None
@@ -1302,18 +1551,80 @@ def admin_bulk_preview_faculty(
             try:
                 phone = validate_phone(raw_phone, required=True, field_name="Contact Number")
             except HTTPException as he:
-                row_errors.append(he.detail)
+                field_errors.append({"field": "phone", "reason": he.detail})
 
-        # Standardize Role
-        allowed_roles = ["Teacher", "ClassTeacher", "SubjectTeacher", "Staff", "Accountant", "Librarian", "Counselor", "Admin"]
-        role = raw_role if raw_role in allowed_roles else "Teacher"
+        # Validate Role
+        role = _normalize_faculty_role(raw_role)
+        if not role:
+            field_errors.append({
+                "field": "role",
+                "reason": f"Unsupported role '{raw_role}'. Allowed: Teacher, ClassTeacher, SubjectTeacher, Staff, Accountant, Librarian, Counselor, Admin, Principal",
+            })
+            role = "Teacher"
 
-        if row_errors:
+        # Validate Class / Section
+        if bool(assigned_grade) != bool(assigned_section):
+            field_errors.append({
+                "field": "assigned_grade" if not assigned_grade else "assigned_section",
+                "reason": "Both assigned_grade and assigned_section must be provided together",
+            })
+        elif assigned_grade and assigned_section:
+            if not assigned_grade.replace("-", "").isalnum() or len(assigned_grade) > 10:
+                field_errors.append({"field": "assigned_grade", "reason": f"Invalid grade '{assigned_grade}'"})
+            if not assigned_section.isalnum() or len(assigned_section) > 10:
+                field_errors.append({"field": "assigned_section", "reason": f"Invalid section '{assigned_section}'"})
+            if role == "ClassTeacher":
+                cls_key = (assigned_grade.upper(), assigned_section.upper())
+                if cls_key in existing_class_teachers or cls_key in batch_class_teachers:
+                    field_errors.append({
+                        "field": "assigned_grade",
+                        "reason": f"Class {assigned_grade}-{assigned_section} already has an active ClassTeacher assigned",
+                    })
+                else:
+                    batch_class_teachers.add(cls_key)
+
+        # Validate Curriculum Level & Subject Applicability (if provided)
+        resolved_level_id = None
+        resolved_level_code = None
+        if raw_level:
+            lvl_match = levels_by_code.get(raw_level.upper()) or levels_by_name.get(raw_level.lower())
+            if not lvl_match:
+                field_errors.append({
+                    "field": "curriculum_level",
+                    "reason": f"Unknown curriculum level '{raw_level}' for this school",
+                })
+            else:
+                resolved_level_id = str(lvl_match.id)
+                resolved_level_code = lvl_match.level_code
+                if assigned_grade:
+                    lvl_grades = [g.upper() for g in lvl_match.get_grades()]
+                    if lvl_grades and assigned_grade.upper() not in lvl_grades:
+                        field_errors.append({
+                            "field": "assigned_grade",
+                            "reason": f"Class '{assigned_grade}' does not belong to curriculum level '{lvl_match.name}'",
+                        })
+        elif assigned_grade:
+            for l in school_levels:
+                if assigned_grade.upper() in [g.upper() for g in l.get_grades()]:
+                    resolved_level_id = str(l.id)
+                    resolved_level_code = l.level_code
+                    break
+
+        if subject_name and assigned_grade:
+            existing_subj = subjects_by_name.get(subject_name.lower())
+            if existing_subj and not _is_subject_applicable(existing_subj, assigned_grade, resolved_level_code):
+                field_errors.append({
+                    "field": "subject_name",
+                    "reason": f"Subject '{existing_subj.name}' is not applicable to Class {assigned_grade}",
+                })
+
+        if field_errors:
             errors.append({
                 "row": row_num,
                 "name": raw_name or "N/A",
                 "email": raw_email or "N/A",
-                "errors": row_errors,
+                "field_errors": field_errors,
+                "errors": [f"{fe['field']}: {fe['reason']}" for fe in field_errors],
             })
         else:
             valid_rows.append({
@@ -1324,6 +1635,8 @@ def admin_bulk_preview_faculty(
                 "assigned_grade": assigned_grade or None,
                 "assigned_section": assigned_section or None,
                 "subject_name": subject_name or None,
+                "curriculum_level_id": resolved_level_id,
+                "academic_year": row_ay,
             })
 
     return {
@@ -1361,6 +1674,8 @@ def admin_bulk_commit_faculty(
     current_staff = db.query(UserDB).filter(
         UserDB.school_id == user.school_id,
         UserDB.role != "Parent",
+        UserDB.is_active == True,
+        UserDB.deleted_at.is_(None),
     ).count()
 
     if current_staff + len(valid_rows) > max_staff:
@@ -1369,36 +1684,33 @@ def admin_bulk_commit_faculty(
             detail=f"Staff limit exceeded. Adding {len(valid_rows)} faculty would exceed your limit ({current_staff + len(valid_rows)}/{max_staff}).",
         )
 
-    import json as _json
-    from models.user_db import DEFAULT_STAFF_PERMISSIONS
-
     inserted_count = 0
+    skipped_count = 0
     assigned_count = 0
     created_creds = []
 
     try:
         for r in valid_rows:
-            role = r.get("role") or "Teacher"
-            if role.lower() == "admin":
-                perms_final = {k: True for k in DEFAULT_STAFF_PERMISSIONS}
-            else:
-                perms_final = {**DEFAULT_STAFF_PERMISSIONS}
+            clean_email = (r.get("email") or "").strip().lower()
+            if not clean_email:
+                skipped_count += 1
+                continue
+            existing_u = db.query(UserDB).filter(func.lower(UserDB.email) == clean_email).first()
+            if existing_u:
+                skipped_count += 1
+                continue
 
+            role = r.get("role") or "Teacher"
             default_pass = "Faculty@123"
-            new_u = UserDB(
+            new_u = _create_faculty_user(
+                db=db,
                 school_id=user.school_id,
-                email=r["email"].strip().lower(),
-                password_hash=hash_password(default_pass),
-                full_name=r["full_name"].strip(),
+                full_name=r["full_name"],
+                email=clean_email,
                 phone=r.get("phone"),
                 role=role,
-                is_active=True,
-                email_verified=True,
-                must_reset_password=True,
-                permissions_json=_json.dumps(perms_final),
+                password=default_pass,
             )
-            db.add(new_u)
-            db.flush()
             inserted_count += 1
 
             created_creds.append({
@@ -1418,35 +1730,44 @@ def admin_bulk_commit_faculty(
             if assigned_grade and assigned_section:
                 sub_id = None
                 if subject_name:
+                    clean_subj = " ".join(subject_name.strip().split())
                     subj = db.query(Subject).filter(
                         Subject.school_id == user.school_id,
-                        Subject.name.ilike(subject_name.strip())
+                        func.lower(func.trim(Subject.name)) == clean_subj.lower(),
                     ).first()
                     if not subj:
                         subj = Subject(
                             school_id=user.school_id,
-                            name=subject_name.strip().title(),
-                            code=subject_name.strip()[:4].upper()
+                            name=clean_subj.title(),
+                            code=clean_subj.replace(" ", "")[:4].upper(),
                         )
                         db.add(subj)
                         db.flush()
                     sub_id = subj.id
 
                 role_t = "ClassTeacher" if role.lower() == "classteacher" else "SubjectTeacher"
+                row_ay = r.get("academic_year") or "2025-26"
                 existing_assign = db.query(TeacherAssignmentDB).filter(
                     TeacherAssignmentDB.school_id == user.school_id,
+                    TeacherAssignmentDB.academic_year == row_ay,
                     TeacherAssignmentDB.teacher_user_id == new_u.id,
                     TeacherAssignmentDB.grade == assigned_grade,
                     TeacherAssignmentDB.section == assigned_section,
+                    TeacherAssignmentDB.role_type == role_t,
+                    TeacherAssignmentDB.subject_id == sub_id,
+                    TeacherAssignmentDB.is_active == True,
                 ).first()
                 if not existing_assign:
                     assignment = TeacherAssignmentDB(
                         school_id=user.school_id,
+                        academic_year=row_ay,
                         teacher_user_id=new_u.id,
+                        curriculum_level_id=r.get("curriculum_level_id"),
                         grade=assigned_grade,
                         section=assigned_section,
                         role_type=role_t,
                         subject_id=sub_id,
+                        is_active=True,
                     )
                     db.add(assignment)
                     assigned_count += 1
@@ -1459,9 +1780,13 @@ def admin_bulk_commit_faculty(
     return {
         "status": "ok",
         "inserted_faculty": inserted_count,
+        "skipped_count": skipped_count,
+        "failed_count": 0,
         "assigned_classes": assigned_count,
         "credentials": created_creds,
-        "message": f"Successfully enrolled {inserted_count} faculty members ({assigned_count} class leads assigned)!",
+        "message": f"Successfully enrolled {inserted_count} faculty member(s)"
+        + (f" ({skipped_count} skipped)" if skipped_count else "")
+        + f" ({assigned_count} class/subject assignment(s) created)!",
     }
 
 
@@ -1537,23 +1862,202 @@ def admin_create_exam(
 
 
 # ─────────────────────────────────────────
+# Curriculum Levels CRUD (Phase 4)
+# ─────────────────────────────────────────
+def _serialize_level(lvl: CurriculumLevelDB) -> dict:
+    return {
+        "id": str(lvl.id),
+        "level_code": lvl.level_code,
+        "name": lvl.name,
+        "description": lvl.description,
+        "applicable_grades": lvl.get_grades(),
+        "streams": lvl.get_streams(),
+        "sort_order": lvl.sort_order,
+        "is_active": bool(lvl.is_active),
+    }
+
+
+def _serialize_subject(s: Subject) -> dict:
+    levels = s.get_applicable_levels()
+    grades = s.get_applicable_grades()
+    streams = s.get_applicable_streams()
+    return {
+        "id": str(s.id),
+        "name": s.name,
+        "code": s.code,
+        "sort_order": s.sort_order,
+        "applicable_levels": levels,
+        "applicable_grades": grades,
+        "applicable_streams": streams,
+        "subject_type": (s.subject_type or "core").lower(),
+        "is_active": bool(s.is_active) if s.is_active is not None else True,
+        "creation_source": getattr(s, "creation_source", None) or "manual",
+        "review_status": getattr(s, "review_status", None) or "reviewed",
+        "needs_configuration": len(levels) == 0 and len(grades) == 0,
+    }
+
+
+def _is_subject_applicable(subj: Subject, grade: str, level_code: Optional[str] = None, stream: Optional[str] = None) -> bool:
+    """Check if a subject applies to the given grade/level/stream. Unconfigured legacy subjects remain compatible."""
+    grades = [g.strip().upper() for g in subj.get_applicable_grades()]
+    levels = [l.strip().upper() for l in subj.get_applicable_levels()]
+    streams = [st.strip().lower() for st in subj.get_applicable_streams()]
+
+    g_norm = str(grade or "").strip().upper()
+    if grades:
+        if g_norm not in grades:
+            return False
+    elif levels and level_code:
+        if str(level_code).strip().upper() not in levels:
+            return False
+
+    if stream and streams:
+        if str(stream).strip().lower() not in streams:
+            return False
+
+    return True
+
+
+@router.get("/curriculum-levels")
+def admin_list_curriculum_levels(
+    include_inactive: bool = False,
+    user=Depends(require_role(["Admin", "Teacher", "ClassTeacher", "SubjectTeacher"])),
+    db: Session = Depends(get_db),
+):
+    """List school-specific curriculum levels (auto-seeding defaults on first access)."""
+    ensure_default_curriculum_levels(db, user.school_id)
+    q = db.query(CurriculumLevelDB).filter(CurriculumLevelDB.school_id == user.school_id)
+    if not include_inactive:
+        q = q.filter(CurriculumLevelDB.is_active == True)
+    rows = q.order_by(CurriculumLevelDB.sort_order.asc(), CurriculumLevelDB.name.asc()).all()
+    return [_serialize_level(l) for l in rows]
+
+
+@router.post("/curriculum-levels")
+def admin_create_curriculum_level(
+    payload: dict,
+    user=Depends(require_role(["Admin"])),
+    db: Session = Depends(get_db),
+):
+    name = (payload.get("name") or "").strip()
+    level_code = (payload.get("level_code") or "").strip().upper() or name.upper().replace(" ", "_")[:30]
+    if not name or not level_code:
+        raise HTTPException(status_code=400, detail="Level name and code are required")
+
+    existing = db.query(CurriculumLevelDB).filter(
+        CurriculumLevelDB.school_id == user.school_id,
+        func.upper(CurriculumLevelDB.level_code) == level_code,
+    ).first()
+    if existing:
+        raise HTTPException(status_code=409, detail=f"Curriculum level code '{level_code}' already exists")
+
+    grades = [str(g).strip() for g in (payload.get("applicable_grades") or []) if str(g).strip()]
+    streams = [str(s).strip() for s in (payload.get("streams") or []) if str(s).strip()]
+
+    lvl = CurriculumLevelDB(
+        school_id=user.school_id,
+        level_code=level_code,
+        name=name,
+        description=(payload.get("description") or "").strip() or None,
+        applicable_grades_json=json.dumps(grades),
+        streams_json=json.dumps(streams),
+        sort_order=int(payload.get("sort_order") or 10),
+        is_active=bool(payload.get("is_active", True)),
+    )
+    db.add(lvl)
+    db.commit()
+    db.refresh(lvl)
+    return {"status": "ok", "level": _serialize_level(lvl)}
+
+
+@router.put("/curriculum-levels/{level_id}")
+def admin_update_curriculum_level(
+    level_id: str,
+    payload: dict,
+    user=Depends(require_role(["Admin"])),
+    db: Session = Depends(get_db),
+):
+    lvl = db.query(CurriculumLevelDB).filter(
+        CurriculumLevelDB.id == level_id,
+        CurriculumLevelDB.school_id == user.school_id,
+    ).first()
+    if not lvl:
+        raise HTTPException(status_code=404, detail="Curriculum level not found")
+
+    if "name" in payload and payload["name"]:
+        lvl.name = payload["name"].strip()
+    if "description" in payload:
+        lvl.description = (payload["description"] or "").strip() or None
+    if "applicable_grades" in payload:
+        grades = [str(g).strip() for g in (payload["applicable_grades"] or []) if str(g).strip()]
+        lvl.applicable_grades_json = json.dumps(grades)
+    if "streams" in payload:
+        streams = [str(s).strip() for s in (payload["streams"] or []) if str(s).strip()]
+        lvl.streams_json = json.dumps(streams)
+    if "sort_order" in payload:
+        lvl.sort_order = int(payload["sort_order"])
+    if "is_active" in payload:
+        lvl.is_active = bool(payload["is_active"])
+    lvl.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(lvl)
+    return {"status": "ok", "level": _serialize_level(lvl)}
+
+
+@router.delete("/curriculum-levels/{level_id}")
+def admin_delete_curriculum_level(
+    level_id: str,
+    user=Depends(require_role(["Admin"])),
+    db: Session = Depends(get_db),
+):
+    lvl = db.query(CurriculumLevelDB).filter(
+        CurriculumLevelDB.id == level_id,
+        CurriculumLevelDB.school_id == user.school_id,
+    ).first()
+    if not lvl:
+        raise HTTPException(status_code=404, detail="Curriculum level not found")
+    lvl.is_active = False
+    lvl.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"status": "ok", "message": f"Curriculum level '{lvl.name}' deactivated"}
+
+
+# ─────────────────────────────────────────
 # Subjects Management CRUD
 # ─────────────────────────────────────────
 @router.get("/subjects")
 def admin_list_subjects(
+    level_code: Optional[str] = None,
+    grade: Optional[str] = None,
+    stream: Optional[str] = None,
+    include_inactive: bool = False,
     user=Depends(require_role(["Admin", "Teacher", "ClassTeacher", "SubjectTeacher"])),
     db: Session = Depends(get_db),
 ):
-    rows = db.query(Subject).filter(Subject.school_id == user.school_id).order_by(Subject.sort_order.asc(), Subject.name.asc()).all()
-    return [
-        {
-            "id": str(s.id),
-            "name": s.name,
-            "code": s.code,
-            "sort_order": s.sort_order,
-        }
-        for s in rows
-    ]
+    q = db.query(Subject).filter(Subject.school_id == user.school_id)
+    if not include_inactive:
+        q = q.filter(Subject.is_active == True)
+    rows = q.order_by(Subject.sort_order.asc(), Subject.name.asc()).all()
+
+    result = []
+    for s in rows:
+        if grade or level_code or stream:
+            # When filtering for a specific class/level, exclude subjects that explicitly do not match
+            s_grades = [g.upper() for g in s.get_applicable_grades()]
+            s_levels = [l.upper() for l in s.get_applicable_levels()]
+            s_streams = [st.lower() for st in s.get_applicable_streams()]
+            if grade:
+                g_u = grade.strip().upper()
+                if s_grades and g_u not in s_grades:
+                    continue
+                if not s_grades and s_levels and level_code and level_code.strip().upper() not in s_levels:
+                    continue
+            elif level_code and s_levels and level_code.strip().upper() not in s_levels:
+                continue
+            if stream and s_streams and stream.strip().lower() not in s_streams:
+                continue
+        result.append(_serialize_subject(s))
+    return result
 
 
 @router.post("/subjects")
@@ -1562,40 +2066,250 @@ def admin_create_subject(
     user=Depends(require_role(["Admin"])),
     db: Session = Depends(get_db),
 ):
-    name = (payload.get("name") or "").strip()
+    name = " ".join((payload.get("name") or "").strip().split())
     code = (payload.get("code") or "").strip() or None
     sort_order = int(payload.get("sort_order") or 0)
+    subject_type = (payload.get("subject_type") or "core").strip().lower()
+    if subject_type not in ("core", "elective"):
+        raise HTTPException(status_code=400, detail="subject_type must be 'core' or 'elective'")
 
     if not name:
         raise HTTPException(status_code=400, detail="Subject name is required")
 
-    sub = Subject(school_id=user.school_id, name=name, code=code, sort_order=sort_order)
+    dup = db.query(Subject).filter(
+        Subject.school_id == user.school_id,
+        func.lower(func.trim(Subject.name)) == name.lower(),
+    ).first()
+    if dup:
+        raise HTTPException(status_code=409, detail=f"Subject '{dup.name}' already exists in your school")
+
+    levels = [str(l).strip().upper() for l in (payload.get("applicable_levels") or []) if str(l).strip()]
+    grades = [str(g).strip() for g in (payload.get("applicable_grades") or []) if str(g).strip()]
+    streams = [str(st).strip() for st in (payload.get("applicable_streams") or []) if str(st).strip()]
+
+    sub = Subject(
+        school_id=user.school_id,
+        name=name,
+        code=code,
+        sort_order=sort_order,
+        applicable_levels_json=json.dumps(levels) if levels else None,
+        applicable_grades_json=json.dumps(grades) if grades else None,
+        applicable_streams_json=json.dumps(streams) if streams else None,
+        subject_type=subject_type,
+        is_active=bool(payload.get("is_active", True)),
+    )
     db.add(sub)
     db.commit()
     db.refresh(sub)
-    return {"status": "ok", "subject": {"id": str(sub.id), "name": sub.name, "code": sub.code}}
+    return {"status": "ok", "subject": _serialize_subject(sub)}
 
 
 # ─────────────────────────────────────────
-# Teacher ↔ Class Assignments
+# Teacher ↔ Class & Subject Assignments
 # ─────────────────────────────────────────
+def _validate_and_resolve_assignment(
+    db: Session,
+    school_id,
+    payload: dict,
+    exclude_assignment_id: Optional[str] = None,
+) -> dict:
+    """Validate teacher, academic year, level, class, section, subject applicability, and uniqueness."""
+    teacher_user_id = payload.get("teacher_user_id") or payload.get("teacher_id")
+    grade = str(payload.get("grade") or "").strip()
+    section = str(payload.get("section") or "").strip().upper()
+    role_type = (payload.get("role_type") or "ClassTeacher").strip()
+    stream = (payload.get("stream") or "").strip() or None
+    subject_id = payload.get("subject_id") or None
+    curriculum_level_id = payload.get("curriculum_level_id") or None
+    allow_override = bool(payload.get("allow_override", False))
+
+    school = db.query(SchoolDB).filter(SchoolDB.id == school_id).first()
+    academic_year = (payload.get("academic_year") or (school.academic_year if school else None) or "2025-26").strip()
+
+    if not teacher_user_id or not grade or not section:
+        raise HTTPException(status_code=400, detail="Teacher, grade, and section are required")
+
+    allowed_role_types = {"ClassTeacher", "SubjectTeacher", "AttendanceManager"}
+    if role_type not in allowed_role_types:
+        raise HTTPException(status_code=400, detail=f"Invalid assignment role_type '{role_type}'. Allowed: {', '.join(sorted(allowed_role_types))}")
+
+    teacher = db.query(UserDB).filter(
+        UserDB.id == teacher_user_id,
+        UserDB.school_id == school_id,
+        UserDB.is_active == True,
+        UserDB.deleted_at.is_(None),
+    ).first()
+    if not teacher:
+        raise HTTPException(status_code=404, detail="Active faculty member not found in your school")
+
+    # Resolve or validate curriculum level
+    levels = ensure_default_curriculum_levels(db, school_id)
+    lvl_obj = None
+    if curriculum_level_id:
+        lvl_obj = db.query(CurriculumLevelDB).filter(
+            CurriculumLevelDB.id == curriculum_level_id,
+            CurriculumLevelDB.school_id == school_id,
+            CurriculumLevelDB.is_active == True,
+        ).first()
+        if not lvl_obj:
+            raise HTTPException(status_code=404, detail="Curriculum level not found in your school")
+        lvl_grades = [g.upper() for g in lvl_obj.get_grades()]
+        if lvl_grades and grade.upper() not in lvl_grades:
+            raise HTTPException(status_code=400, detail=f"Class '{grade}' does not belong to {lvl_obj.name}")
+    else:
+        for l in levels:
+            if grade.upper() in [g.upper() for g in l.get_grades()]:
+                lvl_obj = l
+                break
+
+    if stream and lvl_obj:
+        lvl_streams = [s.lower() for s in lvl_obj.get_streams()]
+        if lvl_streams and stream.lower() not in lvl_streams:
+            raise HTTPException(status_code=400, detail=f"Stream '{stream}' is not configured for {lvl_obj.name}")
+
+    # Validate subject for SubjectTeacher (or if subject_id is supplied)
+    subj_obj = None
+    if role_type == "SubjectTeacher" and not subject_id:
+        raise HTTPException(status_code=400, detail="Subject selection is required for SubjectTeacher assignments")
+
+    if subject_id:
+        subj_obj = db.query(Subject).filter(
+            Subject.id == subject_id,
+            Subject.school_id == school_id,
+            Subject.is_active == True,
+        ).first()
+        if not subj_obj:
+            raise HTTPException(status_code=404, detail="Active subject not found in your school")
+
+        lvl_code = lvl_obj.level_code if lvl_obj else None
+        if not allow_override and not _is_subject_applicable(subj_obj, grade, lvl_code, stream):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Subject '{subj_obj.name}' is not applicable to Class {grade}" + (f" ({stream})" if stream else ""),
+            )
+
+    # Duplicate check (handles NULL subject_id explicitly for SQLite)
+    dup_q = db.query(TeacherAssignmentDB).filter(
+        TeacherAssignmentDB.school_id == school_id,
+        TeacherAssignmentDB.academic_year == academic_year,
+        TeacherAssignmentDB.teacher_user_id == teacher.id,
+        TeacherAssignmentDB.grade == grade,
+        TeacherAssignmentDB.section == section,
+        TeacherAssignmentDB.role_type == role_type,
+        TeacherAssignmentDB.is_active == True,
+    )
+    if subj_obj:
+        dup_q = dup_q.filter(TeacherAssignmentDB.subject_id == subj_obj.id)
+    else:
+        dup_q = dup_q.filter(TeacherAssignmentDB.subject_id.is_(None))
+    if exclude_assignment_id:
+        dup_q = dup_q.filter(TeacherAssignmentDB.id != exclude_assignment_id)
+    if dup_q.first():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Duplicate assignment: {teacher.full_name} already has {role_type} for Class {grade}-{section}" + (f" ({subj_obj.name})" if subj_obj else "") + f" in {academic_year}",
+        )
+
+    return {
+        "teacher": teacher,
+        "academic_year": academic_year,
+        "level": lvl_obj,
+        "grade": grade,
+        "section": section,
+        "stream": stream,
+        "role_type": role_type,
+        "subject": subj_obj,
+    }
+
+
 @router.get("/mappings/teacher-assignments")
 def admin_list_teacher_assignments(
+    academic_year: Optional[str] = None,
+    teacher_id: Optional[str] = None,
+    grade: Optional[str] = None,
+    section: Optional[str] = None,
+    include_inactive: bool = False,
     user=Depends(require_role(["Admin"])),
     db: Session = Depends(get_db),
 ):
-    rows = db.query(TeacherAssignmentDB, UserDB).join(UserDB, TeacherAssignmentDB.teacher_user_id == UserDB.id).filter(TeacherAssignmentDB.school_id == user.school_id).all()
-    return [
-        {
+    q = (
+        db.query(TeacherAssignmentDB, UserDB)
+        .join(UserDB, TeacherAssignmentDB.teacher_user_id == UserDB.id)
+        .filter(
+            TeacherAssignmentDB.school_id == user.school_id,
+            UserDB.is_active == True,
+            UserDB.deleted_at.is_(None),
+        )
+    )
+    if not include_inactive:
+        q = q.filter(TeacherAssignmentDB.is_active == True)
+    if academic_year:
+        q = q.filter(TeacherAssignmentDB.academic_year == academic_year.strip())
+    if teacher_id:
+        q = q.filter(TeacherAssignmentDB.teacher_user_id == teacher_id)
+    if grade:
+        q = q.filter(TeacherAssignmentDB.grade == grade.strip())
+    if section:
+        q = q.filter(TeacherAssignmentDB.section == section.strip().upper())
+
+    rows = q.order_by(TeacherAssignmentDB.academic_year.desc(), TeacherAssignmentDB.grade.asc(), TeacherAssignmentDB.section.asc()).all()
+    subj_ids = {a.subject_id for a, _ in rows if a.subject_id}
+    lvl_ids = {a.curriculum_level_id for a, _ in rows if a.curriculum_level_id}
+    subj_map = {str(s.id): s for s in db.query(Subject).filter(Subject.id.in_(subj_ids)).all()} if subj_ids else {}
+    lvl_map = {str(l.id): l for l in db.query(CurriculumLevelDB).filter(CurriculumLevelDB.id.in_(lvl_ids)).all()} if lvl_ids else {}
+
+    out = []
+    for a, u in rows:
+        s_obj = subj_map.get(str(a.subject_id)) if a.subject_id else None
+        l_obj = lvl_map.get(str(a.curriculum_level_id)) if a.curriculum_level_id else None
+        out.append({
             "id": str(a.id),
+            "academic_year": a.academic_year or "2025-26",
             "teacher_id": str(a.teacher_user_id),
             "teacher_name": u.full_name,
+            "teacher_email": u.email,
+            "curriculum_level_id": str(a.curriculum_level_id) if a.curriculum_level_id else None,
+            "level_code": l_obj.level_code if l_obj else None,
+            "level_name": l_obj.name if l_obj else None,
             "grade": a.grade,
             "section": a.section,
+            "stream": a.stream,
             "role_type": a.role_type,
-        }
-        for a, u in rows
-    ]
+            "subject_id": str(a.subject_id) if a.subject_id else None,
+            "subject_name": s_obj.name if s_obj else None,
+            "subject_code": s_obj.code if s_obj else None,
+            "is_active": bool(a.is_active),
+        })
+    return out
+
+
+def _deactivate_previous_class_teachers(
+    db: Session,
+    school_id,
+    academic_year: str,
+    grade: str,
+    section: str,
+    new_teacher_id,
+    exclude_assignment_id: Optional[str] = None,
+) -> int:
+    """Remove/deactivate any previous active ClassTeacher for the same class-section in this academic year."""
+    q = db.query(TeacherAssignmentDB).filter(
+        TeacherAssignmentDB.school_id == school_id,
+        TeacherAssignmentDB.academic_year == academic_year,
+        TeacherAssignmentDB.grade == grade,
+        TeacherAssignmentDB.section == section,
+        TeacherAssignmentDB.role_type == "ClassTeacher",
+        TeacherAssignmentDB.is_active == True,
+        TeacherAssignmentDB.teacher_user_id != new_teacher_id,
+    )
+    if exclude_assignment_id:
+        q = q.filter(TeacherAssignmentDB.id != exclude_assignment_id)
+    prev_rows = q.all()
+    now_utc = datetime.now(timezone.utc)
+    for row in prev_rows:
+        row.is_active = False
+        row.updated_at = now_utc
+    return len(prev_rows)
 
 
 @router.post("/mappings/teacher-assignments")
@@ -1604,24 +2318,500 @@ def admin_assign_teacher(
     user=Depends(require_role(["Admin"])),
     db: Session = Depends(get_db),
 ):
-    teacher_user_id = payload.get("teacher_user_id")
-    grade = (payload.get("grade") or "").strip()
-    section = (payload.get("section") or "").strip().upper()
-    role_type = payload.get("role_type") or "ClassTeacher"
-
-    if not teacher_user_id or not grade or not section:
-        raise HTTPException(status_code=400, detail="Teacher, grade, and section are required")
-
+    resolved = _validate_and_resolve_assignment(db, user.school_id, payload)
+    replaced_count = 0
+    if resolved["role_type"] == "ClassTeacher":
+        replaced_count = _deactivate_previous_class_teachers(
+            db,
+            user.school_id,
+            resolved["academic_year"],
+            resolved["grade"],
+            resolved["section"],
+            resolved["teacher"].id,
+        )
     assign = TeacherAssignmentDB(
         school_id=user.school_id,
-        teacher_user_id=teacher_user_id,
-        grade=grade,
-        section=section,
-        role_type=role_type,
+        academic_year=resolved["academic_year"],
+        teacher_user_id=resolved["teacher"].id,
+        curriculum_level_id=resolved["level"].id if resolved["level"] else None,
+        grade=resolved["grade"],
+        section=resolved["section"],
+        stream=resolved["stream"],
+        role_type=resolved["role_type"],
+        subject_id=resolved["subject"].id if resolved["subject"] else None,
+        is_active=True,
     )
     db.add(assign)
     db.commit()
-    return {"status": "ok", "message": "Teacher assigned successfully"}
+    db.refresh(assign)
+    return {
+        "status": "ok",
+        "message": "Teacher assigned successfully",
+        "assignment": {
+            "id": str(assign.id),
+            "academic_year": assign.academic_year,
+            "teacher_id": str(assign.teacher_user_id),
+            "teacher_name": resolved["teacher"].full_name,
+            "curriculum_level_id": str(assign.curriculum_level_id) if assign.curriculum_level_id else None,
+            "level_name": resolved["level"].name if resolved["level"] else None,
+            "grade": assign.grade,
+            "section": assign.section,
+            "stream": assign.stream,
+            "role_type": assign.role_type,
+            "subject_id": str(assign.subject_id) if assign.subject_id else None,
+            "subject_name": resolved["subject"].name if resolved["subject"] else None,
+        },
+    }
+
+
+@router.put("/mappings/teacher-assignments/{assignment_id}")
+def admin_update_teacher_assignment(
+    assignment_id: str,
+    payload: dict,
+    user=Depends(require_role(["Admin"])),
+    db: Session = Depends(get_db),
+):
+    assign = db.query(TeacherAssignmentDB).filter(
+        TeacherAssignmentDB.id == assignment_id,
+        TeacherAssignmentDB.school_id == user.school_id,
+    ).first()
+    if not assign:
+        raise HTTPException(status_code=404, detail="Assignment not found")
+
+    merged = {
+        "teacher_user_id": payload.get("teacher_user_id", str(assign.teacher_user_id)),
+        "academic_year": payload.get("academic_year", assign.academic_year),
+        "curriculum_level_id": payload.get("curriculum_level_id", str(assign.curriculum_level_id) if assign.curriculum_level_id else None),
+        "grade": payload.get("grade", assign.grade),
+        "section": payload.get("section", assign.section),
+        "stream": payload.get("stream", assign.stream),
+        "role_type": payload.get("role_type", assign.role_type),
+        "subject_id": payload.get("subject_id", str(assign.subject_id) if assign.subject_id else None),
+        "allow_override": payload.get("allow_override", False),
+    }
+    resolved = _validate_and_resolve_assignment(db, user.school_id, merged, exclude_assignment_id=assignment_id)
+    if resolved["role_type"] == "ClassTeacher":
+        _deactivate_previous_class_teachers(
+            db,
+            user.school_id,
+            resolved["academic_year"],
+            resolved["grade"],
+            resolved["section"],
+            resolved["teacher"].id,
+            exclude_assignment_id=assignment_id,
+        )
+
+    assign.academic_year = resolved["academic_year"]
+    assign.teacher_user_id = resolved["teacher"].id
+    assign.curriculum_level_id = resolved["level"].id if resolved["level"] else None
+    assign.grade = resolved["grade"]
+    assign.section = resolved["section"]
+    assign.stream = resolved["stream"]
+    assign.role_type = resolved["role_type"]
+    assign.subject_id = resolved["subject"].id if resolved["subject"] else None
+    if "is_active" in payload:
+        assign.is_active = bool(payload["is_active"])
+    assign.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"status": "ok", "message": "Teacher assignment updated successfully"}
+
+
+@router.get("/curriculum-structure")
+def admin_get_curriculum_structure(
+    academic_year: Optional[str] = None,
+    subject_id: Optional[str] = None,
+    user=Depends(require_role(["Admin", "Teacher", "ClassTeacher", "SubjectTeacher"])),
+    db: Session = Depends(get_db),
+):
+    """
+    Return school-specific curriculum levels with actual configured classes and sections
+    for the selected academic year, optionally filtered to those eligible for a subject.
+    """
+    from models.timetable_db import TimetableSlotDB
+
+    school = db.query(SchoolDB).filter(SchoolDB.id == user.school_id).first()
+    ay = (academic_year or (school.academic_year if school and school.academic_year else "2025-26")).strip()
+    levels = ensure_default_curriculum_levels(db, user.school_id)
+    active_levels = [l for l in levels if l.is_active]
+
+    subj_obj = None
+    if subject_id:
+        subj_obj = db.query(Subject).filter(
+            Subject.id == subject_id,
+            Subject.school_id == user.school_id,
+            Subject.is_active == True,
+        ).first()
+        if not subj_obj:
+            raise HTTPException(status_code=404, detail="Active subject not found in your school")
+
+    # Discover actual (grade, section) pairs configured in this school & academic year
+    grade_sections: dict[str, set[str]] = {}
+    for g, sec in (
+        db.query(StudentDB.grade, StudentDB.section)
+        .filter(StudentDB.school_id == user.school_id, StudentDB.is_active == True)
+        .distinct()
+        .all()
+    ):
+        if g and sec:
+            grade_sections.setdefault(str(g).strip(), set()).add(str(sec).strip().upper())
+
+    for g, sec in (
+        db.query(TeacherAssignmentDB.grade, TeacherAssignmentDB.section)
+        .filter(
+            TeacherAssignmentDB.school_id == user.school_id,
+            TeacherAssignmentDB.academic_year == ay,
+            TeacherAssignmentDB.is_active == True,
+        )
+        .distinct()
+        .all()
+    ):
+        if g and sec:
+            grade_sections.setdefault(str(g).strip(), set()).add(str(sec).strip().upper())
+
+    for g, sec in (
+        db.query(TimetableSlotDB.grade, TimetableSlotDB.section)
+        .filter(TimetableSlotDB.school_id == user.school_id)
+        .distinct()
+        .all()
+    ):
+        if g and sec:
+            grade_sections.setdefault(str(g).strip(), set()).add(str(sec).strip().upper())
+
+    def _grade_sort_key(val: str):
+        return (0, int(val)) if val.isdigit() else (1, val)
+
+    structured_levels = []
+    for lvl in active_levels:
+        lvl_grades = lvl.get_grades()
+        lvl_streams = lvl.get_streams()
+        if subj_obj:
+            s_levels = [x.upper() for x in subj_obj.get_applicable_levels()]
+            s_grades = [x.upper() for x in subj_obj.get_applicable_grades()]
+            s_streams = [x.lower() for x in subj_obj.get_applicable_streams()]
+            if s_levels and lvl.level_code.upper() not in s_levels:
+                # Still include if specific applicable_grades overlap this level
+                if not s_grades or not any(g.upper() in s_grades for g in lvl_grades):
+                    continue
+            if s_streams and lvl_streams:
+                lvl_streams = [st for st in lvl_streams if st.lower() in s_streams]
+
+        classes_out = []
+        for g in sorted(lvl_grades, key=_grade_sort_key):
+            if subj_obj and not _is_subject_applicable(subj_obj, g, lvl.level_code):
+                continue
+            secs = sorted(grade_sections.get(g, set()))
+            classes_out.append({
+                "grade": g,
+                "sections": secs,
+                "has_sections": len(secs) > 0,
+            })
+
+        if subj_obj and len(classes_out) == 0:
+            continue
+
+        structured_levels.append({
+            "id": str(lvl.id),
+            "level_code": lvl.level_code,
+            "name": lvl.name,
+            "description": lvl.description,
+            "streams": lvl_streams,
+            "classes": classes_out,
+        })
+
+    return {
+        "academic_year": ay,
+        "subject": _serialize_subject(subj_obj) if subj_obj else None,
+        "levels": structured_levels,
+    }
+
+
+@router.post("/mappings/teacher-assignments/bulk")
+def admin_bulk_assign_teacher(
+    payload: dict,
+    user=Depends(require_role(["Admin"])),
+    db: Session = Depends(get_db),
+):
+    """
+    Transactionally create (and optionally remove) multiple individual teacher-subject-class-section
+    assignment rows in a single atomic operation.
+    """
+    from models.audit_log_db import AuditLogDB
+
+    teacher_user_id = payload.get("teacher_user_id") or payload.get("teacher_id")
+    default_role_type = (payload.get("role_type") or "SubjectTeacher").strip()
+    school = db.query(SchoolDB).filter(SchoolDB.id == user.school_id).first()
+    academic_year = (payload.get("academic_year") or (school.academic_year if school else None) or "2025-26").strip()
+    remove_ids = [str(rid) for rid in (payload.get("remove_assignment_ids") or []) if rid]
+
+    if not teacher_user_id:
+        raise HTTPException(status_code=400, detail="teacher_user_id is required")
+
+    teacher = db.query(UserDB).filter(
+        UserDB.id == teacher_user_id,
+        UserDB.school_id == user.school_id,
+        UserDB.is_active == True,
+        UserDB.deleted_at.is_(None),
+    ).first()
+    if not teacher:
+        raise HTTPException(status_code=404, detail="Active faculty member not found in your school")
+
+    # Normalize items: support either `items` list (multi-subject) or `subject_id` + `combinations`
+    raw_items = payload.get("items")
+    if raw_items is None:
+        combos = payload.get("combinations") or []
+        top_subject_id = payload.get("subject_id")
+        raw_items = [
+            {
+                "subject_id": top_subject_id,
+                "curriculum_level_id": c.get("curriculum_level_id"),
+                "grade": c.get("grade"),
+                "section": c.get("section"),
+                "stream": c.get("stream"),
+                "role_type": c.get("role_type") or default_role_type,
+            }
+            for c in combos
+        ]
+
+    if not raw_items and not remove_ids:
+        raise HTTPException(status_code=400, detail="Provide at least one class-section combination or removal")
+
+    # Validate removals belong to this school & teacher
+    to_remove = []
+    for rid in remove_ids:
+        r_obj = db.query(TeacherAssignmentDB).filter(
+            TeacherAssignmentDB.id == rid,
+            TeacherAssignmentDB.school_id == user.school_id,
+            TeacherAssignmentDB.teacher_user_id == teacher.id,
+        ).first()
+        if not r_obj:
+            raise HTTPException(status_code=404, detail=f"Assignment '{rid}' not found for this teacher in your school")
+        to_remove.append(r_obj)
+
+    remove_id_set = set(remove_ids)
+    validation_errors = []
+    resolved_rows = []
+    seen_batch_keys = set()
+    seen_batch_class_teachers = set()
+
+    for idx, item in enumerate(raw_items):
+        item_role = (item.get("role_type") or default_role_type).strip()
+        item_payload = {
+            "teacher_user_id": str(teacher.id),
+            "academic_year": academic_year,
+            "curriculum_level_id": item.get("curriculum_level_id"),
+            "grade": item.get("grade"),
+            "section": item.get("section"),
+            "stream": item.get("stream"),
+            "role_type": item_role,
+            "subject_id": item.get("subject_id"),
+            "allow_override": bool(item.get("allow_override", False)),
+        }
+        try:
+            res = _validate_and_resolve_assignment(db, user.school_id, item_payload)
+        except HTTPException as he:
+            # Allow re-creating if the conflicting row is in remove_assignment_ids
+            if he.status_code == 409 and remove_id_set:
+                existing_same = db.query(TeacherAssignmentDB).filter(
+                    TeacherAssignmentDB.school_id == user.school_id,
+                    TeacherAssignmentDB.academic_year == academic_year,
+                    TeacherAssignmentDB.teacher_user_id == teacher.id,
+                    TeacherAssignmentDB.grade == str(item.get("grade") or "").strip(),
+                    TeacherAssignmentDB.section == str(item.get("section") or "").strip().upper(),
+                    TeacherAssignmentDB.role_type == item_role,
+                    TeacherAssignmentDB.is_active == True,
+                ).first()
+                if existing_same and str(existing_same.id) in remove_id_set:
+                    res = None
+                else:
+                    validation_errors.append({
+                        "index": idx,
+                        "grade": item.get("grade"),
+                        "section": item.get("section"),
+                        "subject_id": item.get("subject_id"),
+                        "reason": he.detail,
+                    })
+                    continue
+            else:
+                validation_errors.append({
+                    "index": idx,
+                    "grade": item.get("grade"),
+                    "section": item.get("section"),
+                    "subject_id": item.get("subject_id"),
+                    "reason": he.detail,
+                })
+                continue
+
+        if res is None:
+            continue
+
+        batch_key = (
+            academic_year,
+            str(teacher.id),
+            res["grade"].upper(),
+            res["section"].upper(),
+            res["role_type"],
+            str(res["subject"].id) if res["subject"] else None,
+        )
+        if batch_key in seen_batch_keys:
+            validation_errors.append({
+                "index": idx,
+                "grade": res["grade"],
+                "section": res["section"],
+                "subject_id": str(res["subject"].id) if res["subject"] else None,
+                "reason": f"Duplicate combination in batch: Class {res['grade']}-{res['section']}",
+            })
+            continue
+        seen_batch_keys.add(batch_key)
+
+        if res["role_type"] == "ClassTeacher":
+            ct_key = (res["grade"].upper(), res["section"].upper())
+            if ct_key in seen_batch_class_teachers:
+                validation_errors.append({
+                    "index": idx,
+                    "grade": res["grade"],
+                    "section": res["section"],
+                    "reason": f"Multiple ClassTeacher assignments for Class {res['grade']}-{res['section']} in same batch",
+                })
+                continue
+            existing_ct = db.query(TeacherAssignmentDB).filter(
+                TeacherAssignmentDB.school_id == user.school_id,
+                TeacherAssignmentDB.academic_year == academic_year,
+                TeacherAssignmentDB.grade == res["grade"],
+                TeacherAssignmentDB.section == res["section"],
+                func.lower(TeacherAssignmentDB.role_type) == "classteacher",
+                TeacherAssignmentDB.is_active == True,
+            ).first()
+            if existing_ct and str(existing_ct.id) not in remove_id_set:
+                validation_errors.append({
+                    "index": idx,
+                    "grade": res["grade"],
+                    "section": res["section"],
+                    "reason": f"Class {res['grade']}-{res['section']} already has an active ClassTeacher in {academic_year}",
+                })
+                continue
+            seen_batch_class_teachers.add(ct_key)
+
+        resolved_rows.append(res)
+
+    if validation_errors:
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": f"Bulk assignment validation failed ({len(validation_errors)} error(s)). No changes were saved.",
+                "errors": validation_errors,
+            },
+        )
+
+    created_objs = []
+    try:
+        for r_obj in to_remove:
+            db.delete(r_obj)
+        db.flush()
+
+        for res in resolved_rows:
+            if res["role_type"] == "ClassTeacher":
+                _deactivate_previous_class_teachers(
+                    db,
+                    user.school_id,
+                    res["academic_year"],
+                    res["grade"],
+                    res["section"],
+                    res["teacher"].id,
+                )
+            assign = TeacherAssignmentDB(
+                school_id=user.school_id,
+                academic_year=res["academic_year"],
+                teacher_user_id=res["teacher"].id,
+                curriculum_level_id=res["level"].id if res["level"] else None,
+                grade=res["grade"],
+                section=res["section"],
+                stream=res["stream"],
+                role_type=res["role_type"],
+                subject_id=res["subject"].id if res["subject"] else None,
+                is_active=True,
+            )
+            db.add(assign)
+            created_objs.append((assign, res))
+
+        db.flush()
+        db.add(AuditLogDB(
+            school_id=user.school_id,
+            user_id=user.id,
+            user_email=getattr(user, "email", None),
+            action="teacher_assignments.bulk_update",
+            resource_type="teacher_assignments",
+            resource_id=str(teacher.id),
+            details={
+                "academic_year": academic_year,
+                "created_count": len(created_objs),
+                "removed_count": len(to_remove),
+            },
+        ))
+        db.commit()
+    except HTTPException:
+        db.rollback()
+        raise
+    except Exception as e:
+        db.rollback()
+        raise HTTPException(status_code=500, detail=f"Bulk assignment failed and was rolled back: {str(e)}")
+
+    return {
+        "status": "ok",
+        "created_count": len(created_objs),
+        "removed_count": len(to_remove),
+        "message": f"Saved {len(created_objs)} assignment(s)" + (f" and removed {len(to_remove)}" if to_remove else ""),
+        "assignments": [
+            {
+                "id": str(a.id),
+                "academic_year": a.academic_year,
+                "teacher_id": str(a.teacher_user_id),
+                "curriculum_level_id": str(a.curriculum_level_id) if a.curriculum_level_id else None,
+                "level_name": res["level"].name if res["level"] else None,
+                "grade": a.grade,
+                "section": a.section,
+                "stream": a.stream,
+                "role_type": a.role_type,
+                "subject_id": str(a.subject_id) if a.subject_id else None,
+                "subject_name": res["subject"].name if res["subject"] else None,
+            }
+            for a, res in created_objs
+        ],
+    }
+
+
+@router.post("/mappings/teacher-assignments/bulk-delete")
+def admin_bulk_delete_teacher_assignments(
+    payload: dict,
+    user=Depends(require_role(["Admin"])),
+    db: Session = Depends(get_db),
+):
+    """Remove multiple selected teacher assignments in one transaction without deleting the teacher account."""
+    from models.audit_log_db import AuditLogDB
+
+    ids = [str(x) for x in (payload.get("assignment_ids") or []) if x]
+    if not ids:
+        raise HTTPException(status_code=400, detail="assignment_ids is required")
+
+    rows = db.query(TeacherAssignmentDB).filter(
+        TeacherAssignmentDB.id.in_(ids),
+        TeacherAssignmentDB.school_id == user.school_id,
+    ).all()
+    if len(rows) != len(set(ids)):
+        raise HTTPException(status_code=404, detail="One or more assignments were not found in your school")
+
+    for r in rows:
+        db.delete(r)
+    db.add(AuditLogDB(
+        school_id=user.school_id,
+        user_id=user.id,
+        user_email=getattr(user, "email", None),
+        action="teacher_assignments.bulk_delete",
+        resource_type="teacher_assignments",
+        resource_id=",".join(ids[:5]),
+        details={"removed_count": len(rows)},
+    ))
+    db.commit()
+    return {"status": "ok", "removed_count": len(rows), "message": f"Removed {len(rows)} assignment(s)"}
 
 
 
@@ -1683,20 +2873,48 @@ def admin_update_subject(
     user=Depends(require_role(["Admin"])),
     db: Session = Depends(get_db),
 ):
-    """Update a subject."""
+    """Update a subject including curriculum level, class, stream applicability, and active status."""
     subj = db.query(Subject).filter(Subject.id == subject_id, Subject.school_id == user.school_id).first()
     if not subj:
         raise HTTPException(status_code=404, detail="Subject not found")
 
     if "name" in payload and payload["name"]:
-        subj.name = payload["name"].strip()
+        clean_name = " ".join(payload["name"].strip().split())
+        dup = db.query(Subject).filter(
+            Subject.school_id == user.school_id,
+            Subject.id != subj.id,
+            func.lower(func.trim(Subject.name)) == clean_name.lower(),
+        ).first()
+        if dup:
+            raise HTTPException(status_code=409, detail=f"Subject '{dup.name}' already exists in your school")
+        subj.name = clean_name
     if "code" in payload:
-        subj.code = (payload["code"] or "").strip()
+        subj.code = (payload["code"] or "").strip() or None
     if "sort_order" in payload:
         subj.sort_order = int(payload["sort_order"])
+    if "subject_type" in payload and payload["subject_type"]:
+        stype = str(payload["subject_type"]).strip().lower()
+        if stype not in ("core", "elective"):
+            raise HTTPException(status_code=400, detail="subject_type must be 'core' or 'elective'")
+        subj.subject_type = stype
+    if "applicable_levels" in payload:
+        levels = [str(l).strip().upper() for l in (payload.get("applicable_levels") or []) if str(l).strip()]
+        subj.applicable_levels_json = json.dumps(levels) if levels else None
+    if "applicable_grades" in payload:
+        grades = [str(g).strip() for g in (payload.get("applicable_grades") or []) if str(g).strip()]
+        subj.applicable_grades_json = json.dumps(grades) if grades else None
+    if "applicable_streams" in payload:
+        streams = [str(st).strip() for st in (payload.get("applicable_streams") or []) if str(st).strip()]
+        subj.applicable_streams_json = json.dumps(streams) if streams else None
+    if "is_active" in payload:
+        subj.is_active = bool(payload["is_active"])
+    if "review_status" in payload and payload["review_status"]:
+        subj.review_status = str(payload["review_status"]).strip()
+    subj.updated_at = datetime.now(timezone.utc)
 
     db.commit()
-    return {"status": "ok", "message": f"Subject '{subj.name}' updated"}
+    db.refresh(subj)
+    return {"status": "ok", "message": f"Subject '{subj.name}' updated", "subject": _serialize_subject(subj)}
 
 
 @router.delete("/subjects/{subject_id}")

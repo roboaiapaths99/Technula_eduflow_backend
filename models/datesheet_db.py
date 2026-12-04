@@ -18,7 +18,9 @@ class DatesheetDB(Base):
     grade = Column(String(10), nullable=False, index=True)  # e.g. "10" or "ALL"
     section = Column(String(10), default="ALL", nullable=False)  # e.g. "A" or "ALL"
     academic_year = Column(String(20), default="2025-26", nullable=False)
+    exam_id = Column(GUID, ForeignKey("exams.id", ondelete="SET NULL"), nullable=True, index=True)
     pdf_url = Column(String(500), nullable=True)
+    source_file_path = Column(String(500), nullable=True)
 
     is_published = Column(Boolean, default=False, nullable=False, index=True)
     published_at = Column(DateTime(timezone=True), nullable=True)

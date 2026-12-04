@@ -10,7 +10,7 @@ from datetime import date, datetime, timezone
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
-from sqlalchemy import func, extract
+from sqlalchemy import func, extract, case
 
 from db.session import get_db
 from models.student_db import StudentDB
@@ -184,8 +184,8 @@ def get_student_strength_report(
             StudentDB.grade,
             StudentDB.section,
             func.count(StudentDB.id).label("total"),
-            func.sum(func.case((StudentDB.gender.in_(["Male", "male", "M"]), 1), else_=0)).label("boys"),
-            func.sum(func.case((StudentDB.gender.in_(["Female", "female", "F"]), 1), else_=0)).label("girls"),
+            func.sum(case((StudentDB.gender.in_(["Male", "male", "M"]), 1), else_=0)).label("boys"),
+            func.sum(case((StudentDB.gender.in_(["Female", "female", "F"]), 1), else_=0)).label("girls"),
         )
         .filter(StudentDB.school_id == school_id, StudentDB.is_active == True)
         .group_by(StudentDB.grade, StudentDB.section)

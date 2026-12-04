@@ -199,30 +199,89 @@ def review_leave(
     db.commit()
     db.refresh(leave)
 
+    substitutions_summary = []
+    # Automatic AI Timetable Substitute Allocation when a Teacher/Staff leave is approved
+    if status == "APPROVED" and not leave.student_id and leave.user_id:
+        try:
+            from services.substitute_service import auto_allocate_substitutes_for_teacher
+            cur_date = leave.from_date
+            while cur_date <= leave.to_date:
+                res = auto_allocate_substitutes_for_teacher(
+                    db=db,
+                    school_id=str(leave.school_id),
+                    absent_teacher_id=str(leave.user_id),
+                    target_date=cur_date,
+                    created_by=str(user.id),
+                )
+                substitutions_summary.append(res)
+                cur_date += timedelta(days=1)
+        except Exception:
+            pass
+
     # Dispatch notification to parent honoring multi-channel preferences
     try:
         from services.notification_service import dispatch_multi_channel_notification
         student = leave.student
-        student_name = student.name if student else "your child"
-        title = f"Leave Request {status.title()}"
-        msg = f"Leave application for {student_name} ({leave.from_date} to {leave.to_date}) has been {status}."
-        if remarks:
-            msg += f" Remarks: {remarks}"
-        dispatch_multi_channel_notification(
-            db=db,
-            school_id=str(leave.school_id),
-            user_id=str(leave.parent_user_id),
-            title=title,
-            message=msg,
-            event_type=f"LEAVE_{status}",
-            payload={"leave_id": str(leave.id), "status": status}
-        )
-    except Exception as e:
+        if student:
+            student_name = student.name
+            title = f"Leave Request {status.title()}"
+            msg = f"Leave application for {student_name} ({leave.from_date} to {leave.to_date}) has been {status}."
+            if remarks:
+                msg += f" Remarks: {remarks}"
+            dispatch_multi_channel_notification(
+                db=db,
+                school_id=str(leave.school_id),
+                user_id=str(leave.parent_user_id),
+                title=title,
+                message=msg,
+                event_type=f"LEAVE_{status}",
+                payload={"leave_id": str(leave.id), "status": status}
+            )
+        elif leave.user_id:
+            title = f"Staff Leave Request {status.title()}"
+            msg = f"Your leave request ({leave.from_date} to {leave.to_date}) has been {status}."
+            if remarks:
+                msg += f" Remarks: {remarks}"
+            dispatch_multi_channel_notification(
+                db=db,
+                school_id=str(leave.school_id),
+                user_id=str(leave.user_id),
+                title=title,
+                message=msg,
+                event_type=f"LEAVE_{status}",
+                payload={"leave_id": str(leave.id), "status": status}
+            )
+    except Exception:
         pass
 
     return {
         "status": "ok",
         "leave_id": str(leave.id),
         "new_status": leave.status,
-        "message": f"Leave has been marked as {status} and attendance synced."
+        "substitutions": substitutions_summary,
+        "message": f"Leave has been marked as {status}."
     }
+
+
+@router.get("/my")
+def list_my_leaves(
+    user=Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Returns leave requests submitted by the authenticated user (teacher/staff/parent)."""
+    leaves = db.query(LeaveRequestDB).filter(
+        LeaveRequestDB.school_id == str(user.school_id),
+        LeaveRequestDB.user_id == user.id,
+    ).order_by(LeaveRequestDB.created_at.desc()).all()
+    return [
+        {
+            "id": str(l.id),
+            "leave_type": l.leave_type,
+            "from_date": l.from_date.isoformat(),
+            "to_date": l.to_date.isoformat(),
+            "reason": l.reason,
+            "status": l.status,
+            "admin_remarks": l.admin_remarks,
+        }
+        for l in leaves
+    ]

@@ -27,6 +27,97 @@ def _db() -> Session:
     return SessionLocal()
 
 
+def load_uploaded_marks(school_id=None) -> List[Dict[str, Any]]:
+    """Query stored marks from SQLAlchemy Mark/Exam/Student tables (scoped by school_id if provided)."""
+    from models.marks import Mark
+    from models.exam import Exam
+    db = _db()
+    try:
+        q = (
+            db.query(Mark, Exam, StudentDB, Subject)
+            .join(Exam, Mark.exam_id == Exam.id)
+            .join(StudentDB, Mark.student_id == StudentDB.id)
+            .join(Subject, Mark.subject_id == Subject.id)
+        )
+        if school_id:
+            q = q.filter(Mark.school_id == school_id)
+        rows = q.order_by(Exam.date.desc()).limit(200).all()
+        return [
+            {
+                "admission_no": st.admission_no,
+                "exam_name": ex.name,
+                "exam_date": ex.date.isoformat() if ex.date else "",
+                "max_score": m.max_marks,
+                "student_name": st.name,
+                "subject_name": sub.name,
+                "marks_obtained": m.marks_obtained,
+            }
+            for m, ex, st, sub in rows
+        ]
+    finally:
+        db.close()
+
+
+def save_uploaded_marks(rows: List[Dict[str, Any]], school_id=None) -> int:
+    """Persist uploaded mark rows into the SQLAlchemy Mark table (scoped by school_id)."""
+    from models.marks import Mark
+    from models.exam import Exam
+    import uuid
+    db = _db()
+    saved = 0
+    try:
+        for r in rows:
+            scores = r.get("scores")
+            if not isinstance(scores, dict) or not scores:
+                continue
+            adm = r.get("admission_no")
+            if not adm:
+                continue
+            st_q = db.query(StudentDB).filter(StudentDB.admission_no == adm)
+            if school_id:
+                st_q = st_q.filter(StudentDB.school_id == school_id)
+            st = st_q.first()
+            if not st:
+                continue
+            ex_q = db.query(Exam).filter(Exam.school_id == st.school_id, Exam.name == r.get("exam_name"))
+            ex = ex_q.first()
+            if not ex:
+                continue
+            max_score = float(r.get("max_score") or 100)
+            for sub_name, val in scores.items():
+                sub = db.query(Subject).filter(Subject.school_id == st.school_id, Subject.name == sub_name).first()
+                if not sub:
+                    continue
+                existing_m = db.query(Mark).filter(
+                    Mark.student_id == st.id,
+                    Mark.exam_id == ex.id,
+                    Mark.subject_id == sub.id,
+                ).first()
+                if existing_m:
+                    setattr(existing_m, "marks_obtained", float(val))
+                    setattr(existing_m, "max_marks", max_score)
+                    setattr(existing_m, "entry_status", "ENTERED")
+                else:
+                    db.add(Mark(
+                        id=uuid.uuid4(),
+                        school_id=st.school_id,
+                        student_id=st.id,
+                        exam_id=ex.id,
+                        subject_id=sub.id,
+                        marks_obtained=float(val),
+                        max_marks=max_score,
+                        entry_status="ENTERED",
+                    ))
+                saved += 1
+        db.commit()
+        return saved
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
 def _ensure_teacher_feedback_schema(db: Session) -> None:
     """
     ✅ SAFE (no data loss): add teacher_user_id if missing.
@@ -77,7 +168,7 @@ def _resolve_exam_id(db: Session, exam_name: str, exam_date_iso: str) -> int | N
 
 def _get_subject_names(db: Session) -> List[str]:
     rows = db.query(Subject).order_by(Subject.name.asc()).all()
-    return [s.name for s in rows]
+    return [str(s.name) for s in rows]
 
 
 def _get_all_admission_nos(db: Session) -> set[str]:
@@ -138,8 +229,8 @@ def _enforce_teacher_assigned_to_class(user, grade: str, section: str, db: Sessi
         db.query(TeacherAssignmentDB)
         .filter(
             TeacherAssignmentDB.teacher_user_id == user.id,
-            TeacherAssignmentDB.grade == str(grade),
-            TeacherAssignmentDB.section == str(section),
+            TeacherAssignmentDB.grade == grade,
+            TeacherAssignmentDB.section == section,
         )
         .first()
     )
@@ -164,7 +255,7 @@ def recent_uploads(
     limit: int = 10,
     user=Depends(require_role(["Teacher", "Admin"])),
 ) -> Dict[str, Any]:
-    rows = load_uploaded_marks()
+    rows = load_uploaded_marks(getattr(user, "school_id", None))
     seen = set()
     exams = []
 
@@ -199,7 +290,7 @@ async def upload_marks_csv(
     file: UploadFile = File(...),
     user=Depends(require_role(["Teacher", "Admin"])),
 ) -> Dict[str, Any]:
-    if not file.filename.lower().endswith(".csv"):
+    if not (file.filename or "").lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="Please upload a .csv file")
 
     raw = await file.read()
@@ -324,10 +415,14 @@ async def upload_marks_csv(
             if len(class_set) != 1:
                 raise HTTPException(status_code=400, detail="Upload CSV must contain students from only one grade/section")
 
-            only_grade, only_section = list(class_set)[0]
+            pair = next(iter(class_set))
+            if not pair:
+                raise HTTPException(status_code=400, detail="Could not resolve class for uploaded admission_no(s)")
+            only_grade, only_section = pair
             _enforce_teacher_assigned_to_class(user, only_grade, only_section, db)
 
-        existing = load_uploaded_marks()
+        school_id = getattr(user, "school_id", None)
+        existing = load_uploaded_marks(school_id)
 
         def k(r):
             return (r["admission_no"], r["exam_name"], r["exam_date"])
@@ -337,7 +432,7 @@ async def upload_marks_csv(
             existing_map[k(r)] = r
 
         merged = list(existing_map.values())
-        save_uploaded_marks(merged)
+        save_uploaded_marks(rows_to_store, school_id=school_id)
 
         return {
             "status": "ok",
@@ -354,7 +449,7 @@ async def upload_marks_csv(
 def marks_preview(
     user=Depends(require_role(["Teacher", "Admin"])),
 ) -> Dict[str, Any]:
-    rows = load_uploaded_marks()
+    rows = load_uploaded_marks(getattr(user, "school_id", None))
     return {"count": len(rows), "items": rows}
 
 
@@ -379,7 +474,7 @@ def class_marks(
 
         students = (
             db.query(StudentDB)
-            .filter(StudentDB.grade == str(grade), StudentDB.section == str(section))
+            .filter(StudentDB.grade == grade, StudentDB.section == section)
             .order_by(StudentDB.admission_no.asc(), StudentDB.id.asc())
             .all()
         )
@@ -419,7 +514,7 @@ def class_marks(
         rows_latest = [r for r in exam_rows if r.get("exam_date") == latest_exam_date]
         by_adm = {r.get("admission_no"): r for r in rows_latest}
 
-        feedback_map: Dict[int, Dict[str, Any]] = {}
+        feedback_map: Dict[str, Dict[str, Any]] = {}
         if exam_id_final is not None:
             role = (getattr(user, "role", "") or "").lower()
             teacher_id = user.id if role == "teacher" else None
@@ -440,20 +535,24 @@ def class_marks(
 
             fb_rows = q.all()
             for fb in fb_rows:
-                sid = int(fb.student_id)
+                sid = str(getattr(fb, "student_id", ""))
                 if sid in feedback_map:
                     continue
-                feedback_map[sid] = {"remark": fb.remark, "note": fb.note}
+                feedback_map[sid] = {
+                    "remark": getattr(fb, "remark", None) or getattr(fb, "feedback_text", None),
+                    "note": getattr(fb, "note", None),
+                }
 
         items: List[Dict[str, Any]] = []
         for s in students:
             r = by_adm.get(s.admission_no)
             scores_map = (r or {}).get("scores", {}) or {}
-            fb = feedback_map.get(int(s.id), {}) if feedback_map else {}
+            s_id_str = str(getattr(s, "id", ""))
+            fb = feedback_map.get(s_id_str, {}) if feedback_map else {}
 
             row_out: Dict[str, Any] = {
                 "admission_no": s.admission_no,
-                "student_id": int(s.id),  # ✅ NEW: so UI doesn't need /students mapping
+                "student_id": s_id_str,
                 "student_name": s.name,
                 "exam_name": exam_name,
                 "exam_id": exam_id_final,  # ✅ NEW: always filled if resolvable

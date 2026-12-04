@@ -1,10 +1,11 @@
 """
 Student model — enhanced with school_id, roll_no, gender, dob, photo.
 """
-from sqlalchemy import Column, String, Boolean, DateTime, Date, ForeignKey, UniqueConstraint, Index
+from sqlalchemy import Column, String, Boolean, DateTime, Date, Text, ForeignKey, UniqueConstraint, Index
 from sqlalchemy.orm import relationship
 from db.base import Base, GUID
 import uuid
+import json
 from datetime import datetime, timezone
 
 
@@ -31,6 +32,8 @@ class StudentDB(Base):
     address = Column(String(500), nullable=True)
     medical_notes = Column(String(500), nullable=True)
     previous_school = Column(String(255), nullable=True)
+    stream = Column(String(50), nullable=True)  # Science | Commerce | Humanities (Classes 11-12)
+    elective_subject_ids_json = Column(Text, nullable=True)  # JSON list of enrolled elective Subject IDs
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
     updated_at = Column(DateTime(timezone=True), nullable=True, onupdate=lambda: datetime.now(timezone.utc))
@@ -41,6 +44,15 @@ class StudentDB(Base):
         UniqueConstraint("school_id", "admission_no", name="uq_students_school_admission"),
         Index("ix_students_school_grade_sec", "school_id", "grade", "section"),
     )
+
+    def get_elective_subject_ids(self) -> list[str]:
+        if not self.elective_subject_ids_json:
+            return []
+        try:
+            data = json.loads(self.elective_subject_ids_json)
+            return [str(x).strip() for x in data if str(x).strip()]
+        except Exception:
+            return []
 
     # Relationships
     school = relationship("SchoolDB", back_populates="students")

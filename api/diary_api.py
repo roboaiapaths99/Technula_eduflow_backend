@@ -78,14 +78,15 @@ def create_diary_entry(
         try:
             from services.notification_service import notify_parents_of_student
             action_tag = "⚠️ [Action Required] " if req.action_required else ""
+            diary_title = (req.title or req.category or "Diary Note").strip()
             notify_parents_of_student(
                 db=db,
                 student_id=student.id,
                 school_id=school_id,
-                title=f"📝 {action_tag}Diary Entry: {req.title}",
+                title=f"📝 {action_tag}Diary Entry: {diary_title}",
                 message=f"Teacher {teacher_name} noted: \"{entry.remark}\"",
                 event_type="DIARY_ENTRY",
-                payload={"entry_id": str(entry.id), "student_id": str(student.id), "action_required": req.action_required},
+                payload={"entry_id": str(entry.id), "student_id": str(student.id), "action_required": req.action_required, "screen": "diary", "type": "DIARY_ENTRY"},
             )
         except Exception as e:
             logger.warning(f"Failed to dispatch diary notification: {e}")

@@ -52,38 +52,39 @@ def get_chat_contacts(
     role = (user.role or "").lower()
 
     if role == "parent":
-        links = db.query(ParentStudentDB).filter(ParentStudentDB.parent_user_id == user_id).all()
+        links = (
+            db.query(ParentStudentDB)
+            .filter(
+                ParentStudentDB.parent_user_id == user_id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
+            )
+            .all()
+        )
         student_ids = [str(l.student_id) for l in links]
         if not student_ids:
             return []
 
-        students = db.query(StudentDB).filter(StudentDB.id.in_(student_ids)).all()
+        students = db.query(StudentDB).filter(StudentDB.id.in_(student_ids), StudentDB.is_active == True).all()
         class_keys = set()
         for s in students:
-            class_keys.add((s.grade, s.section))
+            class_keys.add((str(s.grade or "").strip().upper(), str(s.section or "").strip().upper()))
+
+        from api.parent_profile_api import resolve_student_teachers
 
         teacher_ids = set()
+        teacher_role_map = {}
         for grade, section in class_keys:
-            assignments = (
-                db.query(TeacherAssignmentDB)
-                .filter(
-                    TeacherAssignmentDB.school_id == school_id,
-                    TeacherAssignmentDB.grade == grade,
-                    TeacherAssignmentDB.section == section,
-                )
-                .all()
-            )
-            for a in assignments:
-                teacher_ids.add(str(a.teacher_user_id))
+            for t_info in resolve_student_teachers(db, school_id, grade, section):
+                tid = t_info["teacher_id"]
+                teacher_ids.add(tid)
+                if tid not in teacher_role_map or t_info["is_class_teacher"]:
+                    teacher_role_map[tid] = t_info["role"]
 
         if not teacher_ids:
-            teachers = db.query(UserDB).filter(
-                UserDB.school_id == school_id,
-                UserDB.role.in_(["Teacher", "ClassTeacher", "SubjectTeacher"])
-            ).all()
-            teacher_ids = {str(t.id) for t in teachers}
+            return []
 
-        teachers = db.query(UserDB).filter(UserDB.id.in_(list(teacher_ids))).all()
+        teachers = db.query(UserDB).filter(UserDB.id.in_(list(teacher_ids)), UserDB.is_active == True).all()
         for t in teachers:
             conv_id = _make_conversation_id(user_id, str(t.id))
             unread = db.query(func.count(ChatMessageDB.id)).filter(
@@ -99,7 +100,7 @@ def get_chat_contacts(
             contacts.append({
                 "user_id": str(t.id),
                 "full_name": t.full_name,
-                "role": t.role,
+                "role": teacher_role_map.get(str(t.id), t.role),
                 "email": t.email,
                 "unread_count": unread or 0,
                 "last_message": last_msg.content if last_msg else None,
@@ -110,18 +111,30 @@ def get_chat_contacts(
     elif "teacher" in role:
         assignments = (
             db.query(TeacherAssignmentDB)
-            .filter(TeacherAssignmentDB.teacher_user_id == user_id)
+            .filter(
+                TeacherAssignmentDB.teacher_user_id == user_id,
+                TeacherAssignmentDB.is_active == True,
+            )
             .all()
         )
         parent_ids = set()
         for a in assignments:
             students = db.query(StudentDB).filter(
                 StudentDB.school_id == school_id,
-                StudentDB.grade == a.grade,
-                StudentDB.section == a.section,
+                func.upper(func.trim(StudentDB.grade)) == str(a.grade or "").strip().upper(),
+                func.upper(func.trim(StudentDB.section)) == str(a.section or "").strip().upper(),
+                StudentDB.is_active == True,
             ).all()
             for s in students:
-                links = db.query(ParentStudentDB).filter(ParentStudentDB.student_id == s.id).all()
+                links = (
+                    db.query(ParentStudentDB)
+                    .filter(
+                        ParentStudentDB.student_id == s.id,
+                        ParentStudentDB.is_verified == True,
+                        ParentStudentDB.status == "approved",
+                    )
+                    .all()
+                )
                 for l in links:
                     parent_ids.add(str(l.parent_user_id))
 
@@ -259,6 +272,41 @@ def send_message(
         }
         manager.dispatch_sync(manager.send_to_user(str(payload.receiver_user_id), ws_event))
         manager.dispatch_sync(manager.broadcast_to_conversation(conv_id, ws_event))
+    except Exception:
+        pass
+
+    # In-App + Push notification for receiver (covers Parent -> Teacher/Admin on web & Teacher -> Parent on mobile)
+    try:
+        from services.notification_service import create_in_app_notification, send_push_notification
+        sender_name = user.full_name or user.email or "User"
+        preview = (
+            clean_content[:120] + ("..." if len(clean_content) > 120 else "")
+            if clean_content
+            else f"Sent a {payload.message_type.lower()} attachment"
+        )
+        notif_payload = {
+            "screen": "chat",
+            "type": "CHAT_MESSAGE",
+            "conversation_id": conv_id,
+            "sender_id": str(user.id),
+            "sender_name": sender_name,
+        }
+        create_in_app_notification(
+            db=db,
+            school_id=school_id,
+            user_id=str(receiver.id),
+            title=f"💬 New message from {sender_name}",
+            message=preview,
+            event_type="CHAT_MESSAGE",
+            payload=notif_payload,
+        )
+        if getattr(receiver, "fcm_token", None):
+            send_push_notification(
+                fcm_token=receiver.fcm_token,
+                title=f"💬 Message from {sender_name}",
+                body=preview,
+                data_payload=notif_payload,
+            )
     except Exception:
         pass
 

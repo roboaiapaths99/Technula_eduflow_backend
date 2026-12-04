@@ -16,6 +16,7 @@ from models.user_db import UserDB
 from models.school import SchoolDB
 from models.profile_change_request_db import ProfileChangeRequestDB
 from models.teacher_assignment_db import TeacherAssignmentDB
+from models.subject import Subject
 from models.attendance_db import AttendanceDB
 from models.holiday_db import HolidayDB
 from auth.dependencies import get_current_user, require_role
@@ -219,6 +220,86 @@ def update_profile(
         }
 
 
+def resolve_student_teachers(db: Session, school_id, grade: str, section: str) -> List[dict]:
+    """Return active teachers for a student's (grade, section) in the school's current academic year, with at most one Class Teacher."""
+    norm_grade = (grade or "").strip().upper()
+    norm_section = (section or "").strip().upper()
+
+    school = db.query(SchoolDB).filter(SchoolDB.id == school_id).first()
+    active_year = (getattr(school, "academic_year", None) or "").strip()
+
+    q = db.query(TeacherAssignmentDB).filter(
+        TeacherAssignmentDB.school_id == school_id,
+        TeacherAssignmentDB.is_active == True,
+        func.upper(func.trim(TeacherAssignmentDB.grade)) == norm_grade,
+        func.upper(func.trim(TeacherAssignmentDB.section)).in_([norm_section, "ALL", ""]),
+    )
+    if active_year:
+        q = q.filter(TeacherAssignmentDB.academic_year == active_year)
+
+    assignments = q.all()
+    if not assignments:
+        return []
+
+    subject_ids = {a.subject_id for a in assignments if a.subject_id}
+    subject_map = {}
+    if subject_ids:
+        for s in db.query(Subject).filter(Subject.id.in_(list(subject_ids))).all():
+            subject_map[str(s.id)] = s.name
+
+    # Pick the single authoritative ClassTeacher for this exact class-section (most recent if duplicates exist)
+    ct_candidates = [
+        a for a in assignments
+        if (a.role_type or "").strip().lower() == "classteacher"
+        and (a.section or "").strip().upper() == norm_section
+    ]
+    ct_candidates.sort(
+        key=lambda a: (a.updated_at or a.created_at or datetime.min.replace(tzinfo=timezone.utc)),
+        reverse=True,
+    )
+    class_teacher_id = str(ct_candidates[0].teacher_user_id) if ct_candidates else None
+
+    grouped = {}
+    for a in assignments:
+        t_user = a.teacher
+        if not t_user or not getattr(t_user, "is_active", True):
+            continue
+        tid = str(t_user.id)
+        if tid not in grouped:
+            grouped[tid] = {
+                "id": tid,
+                "teacher_id": tid,
+                "name": t_user.full_name or t_user.email,
+                "email": t_user.email,
+                "phone": t_user.phone or "Available via Office",
+                "subjects": [],
+            }
+        if a.subject_id and str(a.subject_id) in subject_map:
+            sname = subject_map[str(a.subject_id)]
+            if sname and sname not in grouped[tid]["subjects"]:
+                grouped[tid]["subjects"].append(sname)
+
+    teachers = []
+    for tid, info in grouped.items():
+        is_ct = (tid == class_teacher_id)
+        subj_label = ", ".join(info["subjects"]) if info["subjects"] else ("All Core Subjects" if is_ct else "Academic Instruction")
+        role_label = "Class Teacher" if is_ct else (f"{', '.join(info['subjects'])} Teacher" if info["subjects"] else "Subject Teacher")
+        teachers.append({
+            "id": info["id"],
+            "teacher_id": info["teacher_id"],
+            "name": info["name"],
+            "role": role_label,
+            "role_type": role_label,
+            "is_class_teacher": is_ct,
+            "subject": subj_label,
+            "email": info["email"],
+            "phone": info["phone"],
+        })
+
+    teachers.sort(key=lambda t: (not t["is_class_teacher"], (t["name"] or "").lower()))
+    return teachers
+
+
 # ── SCOPED CLASS TEACHER DIRECTORY ─────────────────────────────────────
 @router.get("/teachers/{student_id}")
 def get_scoped_class_teachers(
@@ -230,31 +311,7 @@ def get_scoped_class_teachers(
     if not student:
         raise HTTPException(status_code=404, detail="Student not found.")
 
-    assignments = db.query(TeacherAssignmentDB).filter(
-        TeacherAssignmentDB.school_id == user.school_id,
-        TeacherAssignmentDB.grade == student.grade,
-        (TeacherAssignmentDB.section == student.section) | (TeacherAssignmentDB.section == "ALL") | (TeacherAssignmentDB.section == "")
-    ).all()
-
-    teachers = []
-    seen = set()
-    for a in assignments:
-        t_user = a.teacher
-        if not t_user or t_user.id in seen:
-            continue
-        seen.add(t_user.id)
-        role_type = "Class Teacher" if getattr(a, "is_class_teacher", False) else "Faculty Teacher"
-        subject_name = a.subject.name if getattr(a, "subject", None) else (a.subject_name if hasattr(a, "subject_name") else "Academic Instruction")
-        teachers.append({
-            "teacher_id": str(t_user.id),
-            "name": t_user.full_name or t_user.email,
-            "role_type": role_type,
-            "subject": subject_name,
-            "email": t_user.email,
-            "phone": t_user.phone or "Available via Office",
-        })
-
-    return teachers
+    return resolve_student_teachers(db, user.school_id, student.grade, student.section)
 
 
 # ── MONTHLY ATTENDANCE CALENDAR & TERM TREND GRAPH ─────────────────────

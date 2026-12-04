@@ -19,6 +19,7 @@ from models.attendance_db import AttendanceDB
 from models.teacher_feedback import TeacherFeedback
 from models.certificate_db import SchoolAssetDB
 from models.parent_student_db import ParentStudentDB
+from models.teacher_assignment_db import TeacherAssignmentDB
 from services.pdf_service import generate_html_report_card, generate_html_progress_letter, generate_batch_html_report_cards
 from services.gemini_service import generate_academic_insights
 from auth.dependencies import get_current_user, get_current_user_optional
@@ -55,6 +56,21 @@ def _verify_student_access(user: Optional[UserDB], student: StudentDB, db: Sessi
     if str(student.school_id) != target_school_id:
         raise HTTPException(status_code=403, detail="Access denied: Student belongs to another school")
 
+    role_lower = (user.role or "").strip().lower()
+    if role_lower in {"teacher", "classteacher", "subjectteacher", "staff", "head_teacher"}:
+        assigned = (
+            db.query(TeacherAssignmentDB)
+            .filter(
+                TeacherAssignmentDB.school_id == student.school_id,
+                TeacherAssignmentDB.teacher_user_id == user.id,
+                TeacherAssignmentDB.grade == student.grade,
+                TeacherAssignmentDB.section == student.section,
+            )
+            .first()
+        )
+        if not assigned:
+            raise HTTPException(status_code=403, detail="Access denied: You are not assigned to this student's class")
+
 
 @router.get("/student/{student_id}/exam/{exam_id}")
 def get_report_card_data(
@@ -70,11 +86,19 @@ def get_report_card_data(
 
     _verify_student_access(current_user, student, db)
 
-    exam = db.query(Exam).filter(Exam.id == exam_id, Exam.school_id == student.school_id).first()
+    role_lower = (getattr(current_user, "role", "") or "").strip().lower()
+    is_parent_or_student = role_lower in {"parent", "student"}
+
+    exam = db.query(Exam).filter(Exam.id == exam_id, Exam.school_id == student.school_id).first() if exam_id != "latest" else None
+    if not exam and exam_id != "latest":
+        raise HTTPException(status_code=404, detail="Examination not found")
+    if exam and is_parent_or_student and not bool(exam.is_published):
+        raise HTTPException(status_code=403, detail="Results for this examination have not been published yet.")
     if not exam:
-        exam = db.query(Exam).filter(Exam.school_id == student.school_id).order_by(Exam.date.desc()).first()
-    if not exam:
-        raise HTTPException(status_code=404, detail="No exams found for this school")
+        eq = db.query(Exam).filter(Exam.school_id == student.school_id)
+        if is_parent_or_student:
+            eq = eq.filter(Exam.is_published == True)
+        exam = eq.order_by(Exam.date.desc()).first()
 
     school = db.query(SchoolDB).filter(SchoolDB.id == student.school_id).first()
     asset = db.query(SchoolAssetDB).filter(SchoolAssetDB.school_id == student.school_id).first()
@@ -83,7 +107,7 @@ def get_report_card_data(
         db.query(Mark)
         .filter(Mark.student_id == student_id, Mark.exam_id == exam.id, Mark.school_id == student.school_id)
         .all()
-    )
+    ) if exam else []
 
     # Attendance summary
     att_records = (
@@ -104,41 +128,101 @@ def get_report_card_data(
             TeacherFeedback.school_id == student.school_id
         )
         .first()
-    )
+    ) if exam else None
 
     marks_list = []
-    total_obtained = 0
-    total_max = 0
+    total_obtained = 0.0
+    total_max = 0.0
+    entered_count = 0
     for m in marks:
         sub_name = m.subject.name if m.subject else "Subject"
-        total_obtained += m.marks_obtained
-        total_max += m.max_marks
-        pct = round((m.marks_obtained / m.max_marks * 100), 1) if m.max_marks > 0 else 0
-        marks_list.append({
-            "subject_id": str(m.subject_id),
-            "subject_name": sub_name,
-            "marks_obtained": m.marks_obtained,
-            "max_marks": m.max_marks,
-            "percentage": pct,
-            "grade_letter": m.grade_letter or ("A" if pct >= 80 else ("B" if pct >= 60 else "C")),
-            "comment": f"Scored {pct}%",
-        })
+        status = (getattr(m, "entry_status", None) or "ENTERED").upper()
+        if status == "ENTERED":
+            entered_count += 1
+            total_obtained += float(m.marks_obtained or 0.0)
+            total_max += float(m.max_marks or 0.0)
+            pct = round((m.marks_obtained / m.max_marks * 100), 1) if m.max_marks > 0 else 0.0
+            pass_pct = float(getattr(exam, "passing_percentage", None) or 33.0) if exam else 33.0
+            gl = m.grade_letter or ("A+" if pct >= 90 else ("A" if pct >= 80 else ("B" if pct >= 60 else ("C" if pct >= pass_pct else "F"))))
+            is_passed = (gl != "F") and (pct >= pass_pct)
+            marks_list.append({
+                "subject_id": str(m.subject_id),
+                "subject_name": sub_name,
+                "marks_obtained": m.marks_obtained,
+                "max_marks": m.max_marks,
+                "percentage": pct,
+                "grade_letter": gl,
+                "is_passed": is_passed,
+                "requires_attention": not is_passed,
+                "entry_status": status,
+                "comment": f"Scored {pct}% — Requires Attention" if not is_passed else f"Scored {pct}%",
+            })
+        else:
+            marks_list.append({
+                "subject_id": str(m.subject_id),
+                "subject_name": sub_name,
+                "marks_obtained": None,
+                "max_marks": m.max_marks,
+                "percentage": None,
+                "grade_letter": status,
+                "entry_status": status,
+                "comment": status.title(),
+            })
 
-    overall_pct = round((total_obtained / total_max * 100), 1) if total_max > 0 else 0
+    overall_pct = round((total_obtained / total_max * 100), 1) if total_max > 0 else None
+
+    # Compute class rank among active students in the same grade & section for this exam
+    class_rank = None
+    class_size = 0
+    if exam and total_max > 0:
+        classmates = (
+            db.query(StudentDB.id)
+            .filter(
+                StudentDB.school_id == student.school_id,
+                func.upper(func.trim(StudentDB.grade)) == str(student.grade or "").strip().upper(),
+                func.upper(func.trim(StudentDB.section)) == str(student.section or "").strip().upper(),
+                StudentDB.is_active == True,
+            )
+            .all()
+        )
+        cm_ids = [c[0] for c in classmates]
+        class_size = len(cm_ids)
+        if cm_ids:
+            cm_marks = (
+                db.query(Mark)
+                .filter(
+                    Mark.school_id == student.school_id,
+                    Mark.exam_id == exam.id,
+                    Mark.student_id.in_(cm_ids),
+                )
+                .all()
+            )
+            totals_by_st = {}
+            for cm in cm_marks:
+                if (getattr(cm, "entry_status", None) or "ENTERED").upper() == "ENTERED":
+                    sid_key = str(cm.student_id)
+                    totals_by_st[sid_key] = totals_by_st.get(sid_key, 0.0) + float(cm.marks_obtained or 0.0)
+            my_total = totals_by_st.get(str(student.id), total_obtained)
+            higher_count = sum(1 for val in totals_by_st.values() if val > my_total)
+            rank_num = higher_count + 1
+            class_rank = f"#{rank_num} / {class_size}" if class_size > 1 else f"#{rank_num}"
 
     return {
         "school": {
             "name": school.name if school else "Technula EduFlow",
-            "address": school.address if school else "CBSE Affiliated",
+            "address": school.address if school else "Affiliated Institution",
             "phone": school.phone if school else "N/A",
+            "board": school.board if school else "CBSE",
+            "academic_year": getattr(school, "academic_year", "2025-26") if school else "2025-26",
             "logo_url": school.logo_url if school else None,
+            "brand_color": getattr(school, "brand_color", "#635bff") if school else "#635bff",
         },
         "assets": {
-            "stamp_image_url": asset.stamp_image_url if asset else None,
-            "signature_image_url": asset.signature_image_url if asset else None,
-            "principal_name": asset.principal_name if asset else "Dr. Alok Verma",
+            "stamp_image_url": (asset.stamp_image_url if asset and asset.stamp_image_url else None) or (getattr(school, "stamp_url", None) if school else None),
+            "signature_image_url": (asset.signature_image_url if asset and asset.signature_image_url else None) or (getattr(school, "signature_url", None) if school else None),
+            "principal_name": (asset.principal_name if asset and asset.principal_name else None) or (getattr(school, "principal_name", None) if school else None) or "Principal",
             "principal_designation": asset.principal_designation if asset else "Principal & Head of Institution",
-            "affiliation_code": asset.affiliation_code if asset else "CBSE/AFF/2730198",
+            "affiliation_code": (asset.affiliation_code if asset and asset.affiliation_code else None) or (getattr(school, "affiliation_no", None) if school else None) or "N/A",
         },
         "student": {
             "id": str(student.id),
@@ -150,24 +234,31 @@ def get_report_card_data(
             "photo_url": student.photo_url,
         },
         "exam": {
-            "id": str(exam.id),
-            "name": exam.name,
-            "term": exam.term,
-            "total_marks": exam.total_marks,
+            "id": str(exam.id) if exam else None,
+            "name": exam.name if exam else "Academic Summary (No Exam Published Yet)",
+            "term": exam.term if exam else "Current Term",
+            "total_marks": exam.total_marks if exam else 0,
+            "date": exam.date.strftime("%d %b %Y") if (exam and getattr(exam, "date", None)) else None,
         },
         "marks": marks_list,
         "overall_percentage": overall_pct,
+        "class_rank": class_rank,
+        "class_size": class_size,
         "attendance": {
             "percentage": att_pct,
             "present_days": present_days,
             "total_days": total_days,
         },
         "feedback": {
-            "feedback": feedback.feedback if feedback else "Keep up the consistent effort!",
+            "feedback": feedback.feedback if feedback else None,
             "strengths": feedback.strengths if feedback else None,
             "needs_work": feedback.needs_work if feedback else None,
         },
-        "ai_summary": f"{student.name} demonstrated good academic consistency across all subjects with an overall score of {overall_pct}%. Continued focus on conceptual clarity will drive further growth.",
+        "ai_summary": (
+            f"{student.name} demonstrated an overall score of {overall_pct}% across {len(marks_list)} evaluated subjects."
+            if marks_list else
+            f"Academic profile for {student.name} (Class {student.grade}-{student.section}). No examination marks have been published yet."
+        ),
     }
 
 
@@ -203,9 +294,7 @@ def view_html_progress_letter(
             .order_by(Exam.date.desc())
             .first()
         )
-        if not exam:
-            raise HTTPException(status_code=404, detail="No exams found for this school")
-        exam_id = str(exam.id)
+        exam_id = str(exam.id) if exam else "latest"
 
     data = get_report_card_data(student_id=student_id, exam_id=exam_id, current_user=current_user, db=db)
     html = generate_html_progress_letter(data)

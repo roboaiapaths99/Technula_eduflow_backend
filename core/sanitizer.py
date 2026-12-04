@@ -98,32 +98,45 @@ def validate_email(email: str | None, field_name: str = "Email Address") -> str:
 def validate_phone(phone: str | None, required: bool = True, field_name: str = "Mobile Number") -> str | None:
     """
     Strict Indian 10-digit mobile number validation:
-    - Strips spaces, hyphens, and +91/91/0 prefix
+    - Rejects floats/decimals, alphabets, and special characters
+    - Allows optional explicit +91 / 91 / 0 prefix only when followed by 10 digits 0-9
     - Must be exactly 10 digits starting with 6, 7, 8, or 9
     - Rejects repetitive digits, sequential fakes, and low digit entropy
     """
-    if not phone or not isinstance(phone, (str, int)) or not str(phone).strip():
+    if phone is None or isinstance(phone, bool):
         if required:
             raise HTTPException(status_code=400, detail=f"{field_name} is required.")
         return None
 
-    # Strip formatting characters
-    digits = re.sub(r"[^\d]", "", str(phone))
-    if digits.startswith("91") and len(digits) == 12:
-        digits = digits[2:]
-    elif digits.startswith("0") and len(digits) == 11:
-        digits = digits[1:]
+    if isinstance(phone, float):
+        raise HTTPException(status_code=400, detail=f"{field_name} must be a valid 10-digit mobile number (digits 0-9 only).")
 
-    if len(digits) != 10:
+    raw = str(phone).strip()
+    if not raw:
+        if required:
+            raise HTTPException(status_code=400, detail=f"{field_name} is required.")
+        return None
+
+    # Allow optional +91 prefix only if followed by digits
+    if raw.startswith("+91"):
+        raw = raw[3:].strip()
+    elif len(raw) == 12 and raw.startswith("91") and raw.isdigit():
+        raw = raw[2:]
+    elif len(raw) == 11 and raw.startswith("0") and raw.isdigit():
+        raw = raw[1:]
+
+    if not re.fullmatch(r"\d{10}", raw):
         raise HTTPException(
             status_code=400,
-            detail=f"{field_name} must be a valid 10-digit mobile number."
+            detail=f"{field_name} must be exactly 10 numeric digits (0-9 only)."
         )
+
+    digits = raw
 
     if digits[0] not in ["6", "7", "8", "9"]:
         raise HTTPException(
             status_code=400,
-            detail=f"{field_name} must be a valid mobile number beginning with 6, 7, 8, or 9."
+            detail=f"{field_name} must be a valid 10-digit mobile number beginning with 6, 7, 8, or 9."
         )
 
     if REPETITIVE_DIGITS_PATTERN.match(digits) or digits in KNOWN_FAKE_PHONES:

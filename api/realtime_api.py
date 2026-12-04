@@ -25,7 +25,7 @@ router = APIRouter(prefix="/realtime", tags=["Realtime & WebSockets"])
 def _authenticate_ws_token(token: str) -> Optional[dict]:
     """Decode JWT token for WebSocket connection authentication."""
     try:
-        payload = jwt.decode(token, settings.JWT_SECRET, algorithms=[settings.JWT_ALGORITHM])
+        payload = jwt.decode(token, settings.JWT_SECRET_KEY, algorithms=[settings.JWT_ALGORITHM])
         return payload
     except JWTError:
         return None

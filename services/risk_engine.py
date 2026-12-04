@@ -121,21 +121,61 @@ def run_risk_evaluation(db: Session, school_id, student_id=None) -> List[RiskCas
                     db.add(risk_case)
                     created_cases.append(risk_case)
 
-        # Rule 3: Failing marks (< 40%) in recent exam
+        # Rule 3: Low / Failing marks (< 50%) in any entered exam (e.g. UT-2)
         recent_marks = (
-            db.query(Mark)
-            .filter(Mark.school_id == school_id, Mark.student_id == student.id)
+            db.query(Mark, Exam)
+            .join(Exam, Mark.exam_id == Exam.id)
+            .filter(
+                Mark.school_id == school_id,
+                Mark.student_id == student.id,
+                Mark.entry_status == "ENTERED",
+            )
             .all()
         )
-        failed_subjects = []
-        for m in recent_marks:
-            if m.max_marks > 0 and (m.marks_obtained / m.max_marks) < 0.40:
-                sub_name = m.subject.name if m.subject else "Subject"
+        low_subjects = []
+        exam_totals = {}
+        for m, ex in recent_marks:
+            if m.max_marks and m.max_marks > 0 and m.marks_obtained is not None:
                 pct = round((m.marks_obtained / m.max_marks) * 100, 1)
-                failed_subjects.append(f"{sub_name} ({pct}%)")
+                ex_key = (str(ex.id), ex.name)
+                tot = exam_totals.setdefault(ex_key, [0.0, 0.0])
+                tot[0] += float(m.marks_obtained)
+                tot[1] += float(m.max_marks)
+                if pct < 50.0:
+                    sub_name = m.subject.name if m.subject else "Subject"
+                    low_subjects.append(f"{sub_name} ({pct}% in {ex.name})")
 
-        if failed_subjects:
-            rule_name = f"FAILING_SUBJECTS_{len(failed_subjects)}"
+        # Flag exam-level overall score < 50% (e.g. UT-2 < 50%)
+        for (ex_id, ex_name), (obt, mx) in exam_totals.items():
+            if mx > 0:
+                ex_pct = round((obt / mx) * 100, 1)
+                if ex_pct < 50.0:
+                    ex_rule = f"EXAM_BELOW_50_{ex_id}"
+                    existing_ex = (
+                        db.query(RiskCaseDB)
+                        .filter(
+                            RiskCaseDB.school_id == school_id,
+                            RiskCaseDB.student_id == student.id,
+                            RiskCaseDB.trigger_rule == ex_rule,
+                            RiskCaseDB.status.in_(["OPEN", "IN_REVIEW"]),
+                        )
+                        .first()
+                    )
+                    if not existing_ex:
+                        risk_case = RiskCaseDB(
+                            school_id=school_id,
+                            student_id=student.id,
+                            risk_level="CRITICAL" if ex_pct < 35.0 else "HIGH",
+                            trigger_rule=ex_rule,
+                            title=f"Low Exam Score ({ex_name}): {ex_pct}%",
+                            description=f"{student.name} ({student.grade}-{student.section}) scored {ex_pct}% overall in {ex_name}, below the 50% threshold.",
+                            status="OPEN",
+                        )
+                        db.add(risk_case)
+                        created_cases.append(risk_case)
+
+        if low_subjects:
+            rule_name = f"FAILING_SUBJECTS_{len(low_subjects)}"
             existing = (
                 db.query(RiskCaseDB)
                 .filter(
@@ -150,10 +190,10 @@ def run_risk_evaluation(db: Session, school_id, student_id=None) -> List[RiskCas
                 risk_case = RiskCaseDB(
                     school_id=school_id,
                     student_id=student.id,
-                    risk_level="CRITICAL" if len(failed_subjects) >= 3 else "HIGH",
+                    risk_level="CRITICAL" if len(low_subjects) >= 3 else "HIGH",
                     trigger_rule=rule_name,
-                    title=f"Academic Alert: Struggling in {len(failed_subjects)} subjects",
-                    description=f"{student.name} scored below 40% passing mark in: {', '.join(failed_subjects)}.",
+                    title=f"Academic Alert: Below 50% in {len(low_subjects)} subject(s)",
+                    description=f"{student.name} scored below 50% in: {', '.join(low_subjects)}.",
                     status="OPEN",
                 )
                 db.add(risk_case)

@@ -54,40 +54,55 @@ def link_child_to_parent(
     If valid Parent Link Code is provided: Auto-approved immediately.
     If no code / unverified: Flagged as 'pending' for School Admin approval.
     """
-    school_id = req.school_id or current_user.school_id
+    from sqlalchemy import func
+    from datetime import datetime, timezone
+    is_datetime_expired = lambda dt: (dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt) < datetime.now(timezone.utc)
+
+    user_school_id = str(current_user.school_id) if getattr(current_user, "school_id", None) else None
+    if req.school_id and user_school_id and str(req.school_id) != user_school_id:
+        raise HTTPException(status_code=403, detail="Cross-school student linking is forbidden.")
+    school_id = user_school_id or req.school_id
     if not school_id:
         raise HTTPException(status_code=400, detail="school_id is required")
 
     student = None
     code_verified = False
+    code_entry = None
 
-    # Check verification code if provided
-    if req.verification_code:
+    # Strictly validate verification code if provided
+    if req.verification_code and req.verification_code.strip():
         clean_code = req.verification_code.strip().upper()
         code_entry = db.query(ParentLinkCodeDB).filter(
             ParentLinkCodeDB.code == clean_code,
             ParentLinkCodeDB.school_id == school_id,
-            ParentLinkCodeDB.is_used == False,
         ).first()
+        if not code_entry:
+            raise HTTPException(status_code=400, detail="Invalid Parent Link Code for this school.")
+        if getattr(code_entry, "is_revoked", False):
+            raise HTTPException(status_code=400, detail="This Parent Link Code has been revoked.")
+        if code_entry.expires_at and is_datetime_expired(code_entry.expires_at):
+            raise HTTPException(status_code=400, detail="This Parent Link Code has expired.")
+        max_uses = getattr(code_entry, "max_uses", 1) or 1
+        use_count = getattr(code_entry, "use_count", 0) or 0
+        if code_entry.is_used or use_count >= max_uses:
+            raise HTTPException(status_code=400, detail="This Parent Link Code has already been used.")
 
-        if code_entry:
-            # Check expiry if field exists
-            expires_at = getattr(code_entry, "expires_at", None)
-            if not (expires_at and expires_at < date.today()):
-                student = db.query(StudentDB).filter(
-                    StudentDB.id == code_entry.student_id,
-                    StudentDB.school_id == school_id,
-                    StudentDB.is_active == True
-                ).first()
-                if student:
-                    code_verified = True
-                    code_entry.is_used = True
-                    if hasattr(code_entry, "used_by_user_id"):
-                        code_entry.used_by_user_id = current_user.id
-                    elif hasattr(code_entry, "used_by_parent_id"):
-                        code_entry.used_by_parent_id = current_user.id
-                    from datetime import datetime, timezone
-                    code_entry.used_at = datetime.now(timezone.utc)
+        student = db.query(StudentDB).filter(
+            StudentDB.id == code_entry.student_id,
+            StudentDB.school_id == school_id,
+            StudentDB.is_active == True,
+        ).first()
+        if not student:
+            raise HTTPException(status_code=404, detail="Associated student not found.")
+        if req.admission_no and student.admission_no and student.admission_no.strip().lower() != req.admission_no.strip().lower():
+            raise HTTPException(status_code=400, detail="This Parent Link Code does not match the provided admission number.")
+        code_verified = True
+        code_entry.use_count = use_count + 1
+        if code_entry.use_count >= max_uses:
+            code_entry.is_used = True
+        if hasattr(code_entry, "used_by_user_id"):
+            code_entry.used_by_user_id = current_user.id
+        code_entry.used_at = datetime.now(timezone.utc)
 
     # If student not found via code, try lookup via ID / admission_no / name
     if not student:
@@ -166,6 +181,7 @@ def link_child_to_parent(
         student_id=student.id,
         relation=req.relation or "Guardian",
         is_verified=code_verified,
+        status="approved" if code_verified else "pending",
     )
     db.add(link)
 
@@ -174,6 +190,10 @@ def link_child_to_parent(
         current_user.school_id = school_id
 
     db.commit()
+
+    if not code_verified:
+        from api.parent_code_api import notify_admins_parent_link_request
+        notify_admins_parent_link_request(db=db, school_id=school_id, requester=current_user, target_student=student, link=link)
 
     if code_verified:
         return {
@@ -251,7 +271,8 @@ def get_parent_children(
         .join(SchoolDB, StudentDB.school_id == SchoolDB.id)
         .filter(
             ParentStudentDB.parent_user_id == target_user_id,
-            ParentStudentDB.is_verified == True
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
         )
         .all()
     )
@@ -290,6 +311,7 @@ def get_parent_children(
             "school_id": str(school.id),
             "school_name": school.name,
             "school_board": school.board,
+            "school_phone": school.phone,
             "attendance_rate": att_rate,
             "photo_url": student.photo_url,
         })
@@ -302,14 +324,14 @@ def get_parent_pending_links(
     current_user: UserDB = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    """List unverified student links awaiting School Admin approval for this parent."""
+    """List unapproved (pending, rejected, or revoked) student links for this parent without exposing student PII."""
     pending = (
         db.query(ParentStudentDB, StudentDB, SchoolDB)
         .join(StudentDB, ParentStudentDB.student_id == StudentDB.id)
         .join(SchoolDB, StudentDB.school_id == SchoolDB.id)
         .filter(
             ParentStudentDB.parent_user_id == current_user.id,
-            ParentStudentDB.is_verified == False
+            ParentStudentDB.is_verified == False,
         )
         .order_by(ParentStudentDB.created_at.desc())
         .all()
@@ -317,19 +339,41 @@ def get_parent_pending_links(
     return [
         {
             "link_id": str(link.id),
-            "student_id": str(student.id),
-            "student_name": student.name,
             "admission_no": student.admission_no,
-            "grade": student.grade,
-            "section": student.section,
+            "student_name": (
+                "Rejected Request" if (getattr(link, "status", "pending") or "").lower() == "rejected"
+                else ("Revoked Access" if (getattr(link, "status", "pending") or "").lower() == "revoked" else "Pending School Approval")
+            ),
             "school_name": school.name,
             "relation": link.relation,
-            "status": "pending_admin_approval",
+            "status": getattr(link, "status", "pending"),
+            "request_reason": getattr(link, "request_reason", None),
+            "rejection_reason": getattr(link, "rejection_reason", None),
             "requested_at": link.created_at.isoformat() if link.created_at else None,
         }
         for link, student, school in pending
     ]
 
+
+
+@router.delete("/pending-links/{link_id}")
+def dismiss_rejected_link(
+    link_id: str,
+    current_user=Depends(require_role(["Parent", "Admin"])),
+    db: Session = Depends(get_db),
+):
+    """Allow a parent to dismiss a rejected or revoked link request from their queue."""
+    link = db.query(ParentStudentDB).filter(
+        ParentStudentDB.id == link_id,
+        ParentStudentDB.parent_user_id == current_user.id,
+    ).first()
+    if not link:
+        raise HTTPException(status_code=404, detail="Link request not found")
+    if (link.status or "").lower() not in ("rejected", "revoked"):
+        raise HTTPException(status_code=400, detail="Only rejected or revoked requests can be dismissed")
+    db.delete(link)
+    db.commit()
+    return {"status": "ok", "message": "Rejected request dismissed"}
 
 
 @router.get("/school-classes/{school_id}")
@@ -435,7 +479,7 @@ def get_student_parent_overview(
 
     exams = (
         db.query(Exam)
-        .filter(Exam.school_id == student.school_id)
+        .filter(Exam.school_id == student.school_id, Exam.is_published == True)
         .order_by(Exam.date.asc())
         .all()
     )
@@ -444,7 +488,11 @@ def get_student_parent_overview(
         db.query(Mark, Subject, Exam)
         .join(Subject, Mark.subject_id == Subject.id)
         .join(Exam, Mark.exam_id == Exam.id)
-        .filter(Mark.student_id == student_id)
+        .filter(
+            Mark.student_id == student_id,
+            Exam.is_published == True,
+            Mark.entry_status == "ENTERED",
+        )
         .all()
     )
 
@@ -549,6 +597,7 @@ def get_student_parent_overview(
             "id": str(school.id) if school else None,
             "name": school.name if school else "Technula EduFlow",
             "board": school.board if school else "CBSE",
+            "phone": school.phone if school else None,
         },
         "attendance": {
             "rate": att_rate,
@@ -641,47 +690,48 @@ def get_student_daily_digest(
     }
 
     due_today_count = sum(1 for h in hw_list if h.due_date == today)
+    completed_statuses = {"SUBMITTED", "LATE", "GRADED", "APPROVED"}
     pending_count = sum(
         1 for h in hw_list
-        if str(h.id) not in subs or subs[str(h.id)].status not in ["SUBMITTED", "GRADED"]
+        if str(h.id) not in subs
+        or (
+            (subs[str(h.id)].status or "").upper() not in completed_statuses
+            and not getattr(subs[str(h.id)], "is_approved", False)
+        )
     )
 
     hw_items = []
     for h in hw_list[:3]:
         sub = subs.get(str(h.id))
-        is_sub = sub and sub.status in ["SUBMITTED", "GRADED"]
+        sub_st = (sub.status or "").upper() if sub else ""
+        is_sub = bool(sub and (sub_st in completed_statuses or getattr(sub, "is_approved", False)))
         hw_items.append({
             "id": str(h.id),
             "title": h.title,
             "due_date": h.due_date.isoformat(),
-            "is_submitted": bool(is_sub),
-            "status": "Submitted" if is_sub else ("Overdue" if today > h.due_date else "Pending"),
+            "is_submitted": is_sub,
+            "status": "Approved" if (sub and (sub_st == "APPROVED" or getattr(sub, "is_approved", False))) else ("Submitted" if is_sub else ("Overdue" if today > h.due_date else "Pending")),
         })
 
-    # 3. Fees
-    structures = (
-        db.query(FeeStructureDB)
-        .filter(
-            FeeStructureDB.school_id == student.school_id,
-            FeeStructureDB.grade == student.grade,
-            FeeStructureDB.is_active == True,
-        )
-        .all()
-    )
-    payments = (
-        db.query(FeePaymentDB)
-        .filter(FeePaymentDB.student_id == student.id, FeePaymentDB.gateway_status == "COMPLETED")
-        .all()
-    )
-    total_fee = sum(s.total_amount for s in structures)
-    paid_fee = sum(p.total_paid for p in payments)
-    pending_fee = max(0.0, round(total_fee - paid_fee, 2))
-    upcoming_dues = [s.due_date for s in structures if s.due_date >= today]
+    # 3. Fees (Centralized Fee Ledger Service)
+    from services.fee_ledger_service import compute_student_fee_ledger
+    fee_ledger = compute_student_fee_ledger(db, str(student.school_id), student)
+    fee_sum = fee_ledger["summary"]
+    upcoming_dues = [
+        date.fromisoformat(i["due_date"])
+        for i in fee_ledger["breakdown"]
+        if i["base_balance"] > 0 and i["due_date"]
+    ]
     next_due_date = min(upcoming_dues).isoformat() if upcoming_dues else None
 
     fees_data = {
-        "status": "CLEARED" if pending_fee == 0 else "DUE",
-        "pending_amount": pending_fee,
+        "academic_year": fee_ledger["academic_year"],
+        "status": fee_sum["status"],
+        "pending_amount": fee_sum["currently_payable_amount"],
+        "currently_payable_amount": fee_sum["currently_payable_amount"],
+        "remaining_base_fees": fee_sum["remaining_base_fees"],
+        "accrued_fines": fee_sum["accrued_fines"],
+        "total_outstanding": fee_sum["total_balance_outstanding"],
         "next_due_date": next_due_date,
     }
 
@@ -740,8 +790,13 @@ def get_student_daily_digest(
         "homework_due_today": hw_items,
         "fees": fees_data,
         "pending_fee": {
-            "amount": pending_fee,
-            "status": "Pending" if pending_fee > 0 else "Paid",
+            "amount": fee_sum["currently_payable_amount"],
+            "currently_payable_amount": fee_sum["currently_payable_amount"],
+            "total_outstanding": fee_sum["total_balance_outstanding"],
+            "remaining_base_fees": fee_sum["remaining_base_fees"],
+            "accrued_fines": fee_sum["accrued_fines"],
+            "academic_year": fee_ledger["academic_year"],
+            "status": "Pending" if fee_sum["total_balance_outstanding"] > 0 else "Paid",
         },
         "announcements": ann_data,
         "latest_notice": {
@@ -769,32 +824,9 @@ def get_student_scoped_teachers(
     if not student:
         raise HTTPException(status_code=404, detail="Student not found.")
 
-    assignments = db.query(TeacherAssignmentDB).filter(
-        TeacherAssignmentDB.school_id == user.school_id,
-        TeacherAssignmentDB.grade == student.grade,
-        (TeacherAssignmentDB.section == student.section) | (TeacherAssignmentDB.section == "ALL") | (TeacherAssignmentDB.section == "")
-    ).all()
+    from api.parent_profile_api import resolve_student_teachers
 
-    teachers = []
-    seen = set()
-    for a in assignments:
-        t_user = a.teacher
-        if not t_user or t_user.id in seen:
-            continue
-        seen.add(t_user.id)
-        role_type = "Class Teacher" if getattr(a, "is_class_teacher", False) else "Faculty Teacher"
-        subject_name = a.subject.name if getattr(a, "subject", None) else (a.subject_name if hasattr(a, "subject_name") else "Academic Instruction")
-        teachers.append({
-            "id": str(t_user.id),
-            "teacher_id": str(t_user.id),
-            "name": t_user.full_name or t_user.email,
-            "role": role_type,
-            "role_type": role_type,
-            "is_class_teacher": getattr(a, "is_class_teacher", False),
-            "subject": subject_name,
-            "email": t_user.email,
-            "phone": t_user.phone or "Available via Office",
-        })
+    teachers = resolve_student_teachers(db, user.school_id, student.grade, student.section)
 
     return {
         "teachers": teachers,

@@ -75,6 +75,47 @@ def _generate_pass_code(db: Session, school_id: Optional[str] = None) -> str:
 
 
 # ── PARENT: REQUEST PASS ───────────────────────────────────────────────
+def _parse_gate_pass_datetime(raw_str: str) -> datetime:
+    """
+    Parses ISO datetimes as well as time-only strings (e.g. '12:30 PM', '15:30', '3:45 pm')
+    combining time-only inputs with today's local date and returning a timezone-aware UTC datetime.
+    """
+    s = (raw_str or "").strip()
+    if not s:
+        raise ValueError("Empty time value")
+
+    local_tz = datetime.now().astimezone().tzinfo
+    now_local = datetime.now(local_tz)
+
+    # 1. Try ISO / standard full datetime formats
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=local_tz)
+        return dt.astimezone(timezone.utc)
+    except ValueError:
+        pass
+
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%d-%m-%Y %H:%M", "%d/%m/%Y %H:%M"):
+        try:
+            dt = datetime.strptime(s, fmt).replace(tzinfo=local_tz)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            continue
+
+    # 2. Try time-only formats (e.g., "12:30 PM", "3:30pm", "15:30", "15:30:00", "3 PM")
+    norm_t = s.upper().replace(".", ":").strip()
+    for fmt in ("%I:%M %p", "%I:%M%p", "%I %p", "%I%p", "%H:%M", "%H:%M:%S"):
+        try:
+            t_only = datetime.strptime(norm_t, fmt).time()
+            dt = datetime.combine(now_local.date(), t_only, tzinfo=local_tz)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            continue
+
+    raise ValueError(f"Unrecognized time format '{s}'. Use HH:MM AM/PM (e.g. 02:30 PM) or YYYY-MM-DDTHH:MM.")
+
+
 @router.post("/request")
 def request_gate_pass(
     payload: dict,
@@ -110,10 +151,24 @@ def request_gate_pass(
         raise HTTPException(status_code=404, detail="Student not found in your school.")
 
     try:
-        expected_out = datetime.fromisoformat(expected_out_str.replace("Z", "+00:00"))
-        expected_return = datetime.fromisoformat(expected_return_str.replace("Z", "+00:00")) if expected_return_str else None
+        expected_out = _parse_gate_pass_datetime(str(expected_out_str))
+        expected_return = _parse_gate_pass_datetime(str(expected_return_str)) if expected_return_str else None
     except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid datetime format: {e}")
+        raise HTTPException(status_code=400, detail=f"Invalid time format: {e}")
+
+    # Enforce: gate pass time cannot be in the past (1-minute clock-skew grace)
+    now_utc = datetime.now(timezone.utc)
+    if expected_out < now_utc - timedelta(minutes=1):
+        raise HTTPException(
+            status_code=400,
+            detail="Gate pass departure time cannot be before the current time. Please select current or future time.",
+        )
+
+    if expected_return and expected_return <= expected_out:
+        raise HTTPException(
+            status_code=400,
+            detail="Expected return time must be after the expected departure time.",
+        )
 
     pass_code = _generate_pass_code(db=db, school_id=str(school_id))
     qr_token = str(uuid.uuid4())
@@ -166,6 +221,35 @@ def request_gate_pass(
             event_type="GATE_PASS_REQUESTED",
             payload={"pass_id": str(gate_pass.id), "pass_code": pass_code, "student_id": str(student.id)},
         )
+
+    # Notify Class Teacher(s) of the student's class via Web App + Email
+    notified_ids = {str(o.id) for o in admins_and_security}
+    class_teachers = db.query(TeacherAssignmentDB).filter(
+        TeacherAssignmentDB.school_id == school_id,
+        TeacherAssignmentDB.grade == student.grade,
+        TeacherAssignmentDB.section == student.section,
+        TeacherAssignmentDB.role_type == "ClassTeacher",
+        TeacherAssignmentDB.is_active == True,
+    ).all()
+    for ct in class_teachers:
+        if ct.teacher_user_id and str(ct.teacher_user_id) not in notified_ids:
+            notified_ids.add(str(ct.teacher_user_id))
+            dispatch_multi_channel_notification(
+                db=db,
+                school_id=school_id,
+                user_id=ct.teacher_user_id,
+                title="Gate Pass Request (Class Student)",
+                message=alert_msg,
+                event_type="GATE_PASS_REQUESTED",
+                payload={"pass_id": str(gate_pass.id), "pass_code": pass_code, "student_id": str(student.id)},
+                override_email=True,
+            )
+
+    try:
+        from services.websocket_manager import manager
+        manager.emit_school_data_updated(school_id, "gate_passes", {"pass_id": str(gate_pass.id)})
+    except Exception:
+        pass
 
     return {
         "success": True,
@@ -426,16 +510,35 @@ def get_admin_gate_pass_queue(
     return res
 
 
-# ── ADMIN: APPROVE PASS ────────────────────────────────────────────────
+def _verify_class_teacher_gate_pass_access(db: Session, user: UserDB, gp: GatePassDB) -> None:
+    role_lower = (user.role or "").strip().lower()
+    if role_lower in ("teacher", "classteacher"):
+        st = gp.student
+        if not st:
+            raise HTTPException(status_code=403, detail="Student record missing for gate pass.")
+        is_ct = db.query(TeacherAssignmentDB).filter(
+            TeacherAssignmentDB.school_id == user.school_id,
+            TeacherAssignmentDB.teacher_user_id == user.id,
+            TeacherAssignmentDB.grade == st.grade,
+            TeacherAssignmentDB.section == st.section,
+            TeacherAssignmentDB.role_type == "ClassTeacher",
+            TeacherAssignmentDB.is_active == True,
+        ).first()
+        if not is_ct:
+            raise HTTPException(status_code=403, detail="Only the assigned Class Teacher or Administration can approve/reject this student's gate pass.")
+
+
+# ── ADMIN / CLASS TEACHER: APPROVE PASS ────────────────────────────────
 @router.post("/{pass_id}/approve")
 def approve_gate_pass(
     pass_id: str,
-    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "Staff"])),
+    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "Staff", "Teacher", "ClassTeacher"])),
     db: Session = Depends(get_db),
 ):
     gp = db.query(GatePassDB).filter(GatePassDB.id == pass_id, GatePassDB.school_id == user.school_id).first()
     if not gp:
         raise HTTPException(status_code=404, detail="Gate pass not found")
+    _verify_class_teacher_gate_pass_access(db, user, gp)
     if gp.status != "requested":
         raise HTTPException(status_code=400, detail=f"Cannot approve pass with status '{gp.status}'")
 
@@ -443,12 +546,13 @@ def approve_gate_pass(
     gp.status = "approved"
     gp.approved_by = user.id
 
+    approver_label = "Class Teacher" if (user.role or "").strip().lower() in ("teacher", "classteacher") else "administrator"
     log = GatePassStatusLogDB(
         gate_pass_id=gp.id,
         from_status=old_status,
         to_status="approved",
         changed_by=user.id,
-        notes=f"Approved by administrator {user.full_name or user.email}",
+        notes=f"Approved by {approver_label} {user.full_name or user.email}",
     )
     db.add(log)
     db.commit()
@@ -466,21 +570,51 @@ def approve_gate_pass(
         payload={"pass_id": str(gp.id), "pass_code": gp.pass_code},
     )
 
+    # Notify Class Teacher(s) via Web App + Email when a student gets allocated/approved gate pass
+    if gp.student:
+        class_teachers = db.query(TeacherAssignmentDB).filter(
+            TeacherAssignmentDB.school_id == user.school_id,
+            TeacherAssignmentDB.grade == gp.student.grade,
+            TeacherAssignmentDB.section == gp.student.section,
+            TeacherAssignmentDB.role_type == "ClassTeacher",
+            TeacherAssignmentDB.is_active == True,
+        ).all()
+        ct_msg = f"Gate pass {gp.pass_code} for {student_name} (Class {gp.student.grade}-{gp.student.section}) has been APPROVED/ALLOCATED by {user.full_name or approver_label}."
+        for ct in class_teachers:
+            if ct.teacher_user_id and str(ct.teacher_user_id) != str(user.id):
+                dispatch_multi_channel_notification(
+                    db=db,
+                    school_id=user.school_id,
+                    user_id=ct.teacher_user_id,
+                    title="Student Gate Pass Allocated",
+                    message=ct_msg,
+                    event_type="GATE_PASS_APPROVED",
+                    payload={"pass_id": str(gp.id), "pass_code": gp.pass_code, "student_id": str(gp.student_id)},
+                    override_email=True,
+                )
+
+    try:
+        from services.websocket_manager import manager
+        manager.emit_school_data_updated(user.school_id, "gate_passes", {"pass_id": str(gp.id)})
+    except Exception:
+        pass
+
     return {"success": True, "message": "Gate pass approved successfully.", "status": "APPROVED", "gate_pass_id": str(gp.id)}
 
 
-# ── ADMIN: REJECT PASS ────────────────────────────────────────────────
+# ── ADMIN / CLASS TEACHER: REJECT PASS ─────────────────────────────────
 @router.post("/{pass_id}/reject")
 def reject_gate_pass(
     pass_id: str,
     payload: dict,
-    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "Staff"])),
+    user: UserDB = Depends(require_role(["Admin", "Principal", "Vice_Principal", "Staff", "Teacher", "ClassTeacher"])),
     db: Session = Depends(get_db),
 ):
     reason = payload.get("reason", "Not approved by administration").strip()
     gp = db.query(GatePassDB).filter(GatePassDB.id == pass_id, GatePassDB.school_id == user.school_id).first()
     if not gp:
         raise HTTPException(status_code=404, detail="Gate pass not found")
+    _verify_class_teacher_gate_pass_access(db, user, gp)
 
     old_status = gp.status
     gp.status = "rejected"

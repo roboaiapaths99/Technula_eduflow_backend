@@ -4,10 +4,15 @@ from typing import Optional, List, Dict, Any
 import logging
 import random
 import secrets
+import hmac
+import hashlib
+import uuid
 from datetime import datetime, timezone, timedelta
 
 logger = logging.getLogger("api.auth")
 
+from sqlalchemy import func
+from sqlalchemy.orm import Session
 from db.session import SessionLocal
 from models.user_db import UserDB
 from models.school import SchoolDB
@@ -16,7 +21,7 @@ from models.teacher_assignment_db import TeacherAssignmentDB
 from models.student_db import StudentDB
 from models.subject import Subject
 from models.otp_token_db import OtpTokenDB
-from auth.auth_service import verify_password, hash_password, create_access_token
+from auth.auth_service import verify_password, hash_password, create_access_token, compute_password_version
 from auth.dependencies import get_current_user
 from core.config import settings
 from core.sanitizer import validate_email, validate_phone, validate_full_name, sanitize_text
@@ -224,39 +229,46 @@ def build_user_payload(db, user: UserDB, school=None) -> dict:
 def login(payload: LoginRequest):
     db = SessionLocal()
     try:
-        email_clean = payload.email.strip().lower()
-        user = db.query(UserDB).filter(UserDB.email == email_clean).first()
+        email_clean = (payload.email or "").strip().lower()
+        if not email_clean or not payload.password:
+            raise HTTPException(status_code=401, detail="Invalid email or password")
+
+        user = db.query(UserDB).filter(func.lower(UserDB.email) == email_clean).first()
 
         # If user not found by email, check if email matches a school official email or school code
         if not user:
             school_match = db.query(SchoolDB).filter(
-                (SchoolDB.email == email_clean) |
-                (SchoolDB.code == payload.email.strip().upper())
+                (func.lower(SchoolDB.email) == email_clean) |
+                (func.upper(SchoolDB.code) == (payload.email or "").strip().upper())
             ).first()
-            if school_match:
+            if school_match and (not payload.school_id or str(school_match.id) == str(payload.school_id)):
                 user = db.query(UserDB).filter(
                     UserDB.school_id == school_match.id,
-                    UserDB.role.ilike("admin")
+                    UserDB.role.ilike("admin"),
                 ).first()
-
-        # If school_id was explicitly provided, also verify school association if needed
-        if not user and payload.school_id:
-            user = db.query(UserDB).filter(
-                UserDB.school_id == payload.school_id,
-                UserDB.email == email_clean
-            ).first()
 
         if not user or not verify_password(payload.password, user.password_hash):
             raise HTTPException(status_code=401, detail="Invalid email or password")
 
-        if not user.is_active:
+        if (
+            payload.school_id
+            and (user.role or "").strip().lower() != "superadmin"
+            and str(user.school_id or "") != str(payload.school_id)
+        ):
+            raise HTTPException(status_code=403, detail="This account belongs to a different school. Please clear or change the selected school.")
+
+        if getattr(user, "deleted_at", None) is not None or not user.is_active:
             raise HTTPException(status_code=403, detail="Your account has been deactivated. Please contact your school administrator.")
 
         school = db.query(SchoolDB).filter(SchoolDB.id == user.school_id).first() if user.school_id else None
+        if school and getattr(school, "is_suspended", False) and (user.role or "").strip().lower() != "superadmin":
+            raise HTTPException(status_code=403, detail="Your school account has been suspended. Please contact support.")
+
         token = create_access_token({
             "sub": str(user.id),
             "role": user.role,
-            "school_id": str(user.school_id) if user.school_id else None
+            "school_id": str(user.school_id) if user.school_id else None,
+            "pwd_v": compute_password_version(user.password_hash),
         })
 
         user_payload = build_user_payload(db, user, school)
@@ -277,7 +289,7 @@ class ForceChangePasswordRequest(BaseModel):
 
 @router.post("/force-change-password")
 def force_change_password(payload: ForceChangePasswordRequest, user: UserDB = Depends(get_current_user)):
-    """Force password change on first login. Clears the must_reset_password flag."""
+    """Force password change on first login. Clears the must_reset_password flag and issues a fresh token."""
     if len(payload.new_password) < 6:
         raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
 
@@ -289,13 +301,22 @@ def force_change_password(payload: ForceChangePasswordRequest, user: UserDB = De
 
         db_user.password_hash = hash_password(payload.new_password)
         db_user.must_reset_password = False
+        db_user.updated_at = datetime.now(timezone.utc)
         db.commit()
+        db.refresh(db_user)
 
         school = db.query(SchoolDB).filter(SchoolDB.id == db_user.school_id).first() if db_user.school_id else None
+        new_token = create_access_token({
+            "sub": str(db_user.id),
+            "role": db_user.role,
+            "school_id": str(db_user.school_id) if db_user.school_id else None,
+            "pwd_v": compute_password_version(db_user.password_hash),
+        })
 
         return {
             "success": True,
             "message": "Password updated successfully. Welcome aboard!",
+            "access_token": new_token,
             "user": build_user_payload(db, db_user, school),
         }
     finally:
@@ -361,82 +382,219 @@ class ForgotPasswordRequest(BaseModel):
     school_id: Optional[str] = None
 
 
+class VerifyRecoveryCodeRequest(BaseModel):
+    email: str
+    recovery_code: str
+    school_id: Optional[str] = None
+
+
 class ResetPasswordRequest(BaseModel):
-    email: Optional[str] = None
-    reset_token: str
+    email: str
+    reset_authorization: str
     new_password: str
+    school_id: Optional[str] = None
 
 
-# In-memory token store (production should use Redis/DB)
-_reset_tokens: dict = {}
+def _hash_recovery_secret(purpose: str, user_id: str, school_id: str, secret_value: str) -> str:
+    """Compute a keyed HMAC-SHA256 digest bound to purpose, user account, and school context."""
+    msg = f"{purpose}:{user_id}:{school_id or ''}:{secret_value.strip()}".encode("utf-8")
+    return hmac.new(settings.JWT_SECRET_KEY.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+
+
+def _resolve_recovery_user(db, email_raw: str, school_id: Optional[str] = None) -> Optional[UserDB]:
+    email_clean = (email_raw or "").strip().lower()
+    if not email_clean:
+        return None
+    q = db.query(UserDB).filter(func.lower(UserDB.email) == email_clean)
+    if school_id:
+        q = q.filter(UserDB.school_id == school_id)
+    user = q.first()
+    if not user:
+        school_q = db.query(SchoolDB).filter(
+            (func.lower(SchoolDB.email) == email_clean) |
+            (func.upper(SchoolDB.code) == (email_raw or "").strip().upper())
+        )
+        if school_id:
+            school_q = school_q.filter(SchoolDB.id == school_id)
+        school_match = school_q.first()
+        if school_match:
+            user = db.query(UserDB).filter(
+                UserDB.school_id == school_match.id,
+                UserDB.role.ilike("admin"),
+            ).first()
+    if not user or not user.is_active or getattr(user, "deleted_at", None) is not None:
+        return None
+    return user
 
 
 @router.post("/forgot-password")
 def forgot_password(payload: ForgotPasswordRequest):
-    """Request a password reset. Returns a reset token for now (production: sends email/SMS)."""
+    """
+    Generate a single-use, 5-minute recovery code, store only its keyed hash in DB,
+    and deliver it strictly to the user's registered email address.
+    Never returns the recovery code in the API response and prevents account enumeration.
+    """
+    generic_response = {
+        "success": True,
+        "message": "If this email is registered, a recovery code has been sent to your registered email address.",
+    }
     db = SessionLocal()
     try:
-        email_clean = payload.email.strip().lower()
-        user = db.query(UserDB).filter(UserDB.email == email_clean).first()
+        user = _resolve_recovery_user(db, payload.email, payload.school_id)
         if not user:
-            school_match = db.query(SchoolDB).filter(
-                (SchoolDB.email == email_clean) |
-                (SchoolDB.code == payload.email.strip().upper())
-            ).first()
-            if school_match:
-                user = db.query(UserDB).filter(
-                    UserDB.school_id == school_match.id,
-                    UserDB.role.ilike("admin")
-                ).first()
+            return generic_response
 
-        if not user:
-            # Don't reveal whether email exists
-            return {"success": True, "message": "If this email is registered, a reset link has been sent."}
+        # Cryptographically secure 6-digit recovery code
+        recovery_code = f"{secrets.randbelow(900000) + 100000}"
+        school_ctx = str(user.school_id) if user.school_id else ""
+        code_digest = _hash_recovery_secret("PASSWORD_RESET", str(user.id), school_ctx, recovery_code)
 
-        import secrets
-        from datetime import datetime, timezone, timedelta
-        token = secrets.token_urlsafe(32)
-        short_code = token[:8].upper()
+        # Invalidate any prior unused recovery codes and reset authorizations for this user
+        db.query(OtpTokenDB).filter(
+            OtpTokenDB.token_type.in_(["PASSWORD_RESET", "PASSWORD_RESET_AUTH"]),
+            OtpTokenDB.identifier == str(user.id),
+            OtpTokenDB.is_used == False,
+        ).update({"is_used": True}, synchronize_session=False)
+        db.commit()
 
-        # Persist to database
-        save_otp_token(
-            db=db,
+        expire_secs = getattr(settings, "PASSWORD_RESET_EXPIRE_SECONDS", 300)
+        entry = OtpTokenDB(
             token_type="PASSWORD_RESET",
-            identifier=user.email.strip().lower(),
-            token=token,
-            short_code=short_code,
+            identifier=str(user.id),
+            token=code_digest,
+            short_code=None,
             school_id=user.school_id,
-            expires_in_seconds=3600,
-            payload={"user_id": str(user.id), "email": user.email}
+            expires_at=datetime.now(timezone.utc) + timedelta(seconds=expire_secs),
+            is_used=False,
+            attempts=0,
         )
-
-        _reset_tokens[token] = {
+        entry.payload = {
             "user_id": str(user.id),
-            "email": user.email,
-            "expires": datetime.now(timezone.utc) + timedelta(hours=1),
+            "school_id": school_ctx or None,
+            "purpose": "PASSWORD_RESET",
         }
+        db.add(entry)
+        db.commit()
 
-        # Try to send via email if configured
+        # Deliver recovery code strictly via email (never in-app, SMS, WhatsApp, or API response)
         try:
-            from services.notification_service import dispatch_multi_channel_notification
-            dispatch_multi_channel_notification(
-                db=db,
-                school_id=user.school_id,
-                user_id=user.id,
-                title="Password Reset Request",
-                message=f"Your password reset code is: {short_code}. This code expires in 1 hour. If you didn't request this, please ignore.",
-                event_type="PASSWORD_RESET",
-                email=user.email,
-                phone=user.phone,
-                payload={"reset_token": short_code},
+            from services.notification_service import send_email
+            expire_mins = max(1, expire_secs // 60)
+            html_body = f"""
+            <div style="font-family: 'Segoe UI', Arial, sans-serif; max-width: 540px; margin: auto; padding: 28px; border: 1px solid #e2e8f0; border-radius: 12px; background: #ffffff;">
+                <h2 style="color: #0f172a; margin-top: 0;">Password Recovery Code</h2>
+                <p style="font-size: 14px; color: #334155; line-height: 1.6;">
+                    We received a request to reset your password. Use the verification code below to continue:
+                </p>
+                <div style="background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
+                    <span style="font-size: 28px; font-weight: 800; letter-spacing: 6px; color: #1e293b;">{recovery_code}</span>
+                </div>
+                <p style="font-size: 13px; color: #64748b; line-height: 1.5;">
+                    This code expires in <strong>{expire_mins} minutes</strong> and can only be used once. If you did not request a password reset, you can safely ignore this email.
+                </p>
+            </div>
+            """
+            ok = send_email(
+                to_email=user.email,
+                subject="Your Password Recovery Code",
+                html_content=html_body,
             )
-        except Exception:
-            pass
+            if not ok:
+                logger.warning("Password recovery email dispatch returned False.")
+        except Exception as e:
+            logger.warning(f"Password recovery email dispatch error: {type(e).__name__}")
+
+        return generic_response
+    finally:
+        db.close()
+
+
+@router.post("/verify-recovery-code")
+def verify_recovery_code(payload: VerifyRecoveryCodeRequest):
+    """
+    Verify the email recovery code server-side and issue a short-lived,
+    single-use reset_authorization token for password reset.
+    """
+    invalid_msg = "Invalid or expired recovery code. Please request a new one."
+    db = SessionLocal()
+    try:
+        user = _resolve_recovery_user(db, payload.email, payload.school_id)
+        if not user:
+            raise HTTPException(status_code=400, detail=invalid_msg)
+
+        db_token = (
+            db.query(OtpTokenDB)
+            .filter(
+                OtpTokenDB.token_type == "PASSWORD_RESET",
+                OtpTokenDB.identifier == str(user.id),
+                OtpTokenDB.is_used == False,
+            )
+            .order_by(OtpTokenDB.created_at.desc())
+            .first()
+        )
+        if not db_token or is_datetime_expired(db_token.expires_at):
+            raise HTTPException(status_code=400, detail=invalid_msg)
+
+        # Enforce school binding
+        school_ctx = str(user.school_id) if user.school_id else ""
+        token_school_ctx = str(db_token.school_id) if db_token.school_id else ""
+        if token_school_ctx != school_ctx:
+            raise HTTPException(status_code=400, detail=invalid_msg)
+
+        max_attempts = getattr(settings, "PASSWORD_RESET_MAX_ATTEMPTS", 5)
+        if (db_token.attempts or 0) >= max_attempts:
+            db_token.is_used = True
+            db.commit()
+            raise HTTPException(status_code=429, detail="Too many failed verification attempts. Please request a new recovery code.")
+
+        expected_digest = _hash_recovery_secret("PASSWORD_RESET", str(user.id), school_ctx, payload.recovery_code or "")
+        if not hmac.compare_digest(db_token.token, expected_digest):
+            db_token.attempts = (db_token.attempts or 0) + 1
+            if db_token.attempts >= max_attempts:
+                db_token.is_used = True
+            db.commit()
+            if db_token.attempts >= max_attempts:
+                raise HTTPException(status_code=429, detail="Too many failed verification attempts. Please request a new recovery code.")
+            raise HTTPException(status_code=400, detail=invalid_msg)
+
+        # Mark recovery code single-use
+        db_token.is_used = True
+
+        # Invalidate any prior unused reset authorizations for this user
+        db.query(OtpTokenDB).filter(
+            OtpTokenDB.token_type == "PASSWORD_RESET_AUTH",
+            OtpTokenDB.identifier == str(user.id),
+            OtpTokenDB.is_used == False,
+        ).update({"is_used": True}, synchronize_session=False)
+
+        # Issue short-lived, single-use reset authorization
+        reset_auth = secrets.token_urlsafe(32)
+        auth_digest = _hash_recovery_secret("PASSWORD_RESET_AUTH", str(user.id), school_ctx, reset_auth)
+        expire_secs = getattr(settings, "PASSWORD_RESET_EXPIRE_SECONDS", 300)
+
+        auth_entry = OtpTokenDB(
+            token_type="PASSWORD_RESET_AUTH",
+            identifier=str(user.id),
+            token=auth_digest,
+            short_code=None,
+            school_id=user.school_id,
+            expires_at=datetime.now(timezone.utc) + timedelta(seconds=expire_secs),
+            is_used=False,
+            attempts=0,
+        )
+        auth_entry.payload = {
+            "user_id": str(user.id),
+            "school_id": school_ctx or None,
+            "purpose": "PASSWORD_RESET_AUTH",
+        }
+        db.add(auth_entry)
+        db.commit()
 
         return {
             "success": True,
-            "message": "If this email is registered, a reset link has been sent.",
-            "reset_token": short_code,  # Short code for manual entry
+            "message": "Recovery code verified. Please set your new password.",
+            "reset_authorization": reset_auth,
+            "expires_in_seconds": expire_secs,
         }
     finally:
         db.close()
@@ -444,82 +602,56 @@ def forgot_password(payload: ForgotPasswordRequest):
 
 @router.post("/reset-password")
 def reset_password(payload: ResetPasswordRequest):
-    """Reset password using token from forgot-password flow."""
+    """Reset password using a verified, single-use reset_authorization token."""
+    invalid_msg = "Invalid or expired reset authorization. Please verify your recovery code again."
+    if not payload.new_password or len(payload.new_password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
+
     db = SessionLocal()
     try:
-        from datetime import datetime, timezone
-        email_clean = payload.email.strip().lower() if payload.email else None
-        matched = False
-        resolved_email = email_clean
+        user = _resolve_recovery_user(db, payload.email, payload.school_id)
+        if not user:
+            raise HTTPException(status_code=400, detail=invalid_msg)
 
-        # If email provided, verify from database
-        if email_clean:
-            db_token = get_active_otp_token(db, "PASSWORD_RESET", email_clean)
-            if db_token and not is_datetime_expired(db_token.expires_at):
-                if (db_token.token == payload.reset_token or
-                    (db_token.short_code and db_token.short_code.upper() == payload.reset_token.upper())):
-                    matched = True
-                    db_token.is_used = True
-                    db.commit()
-
-        # If not matched or no email provided, search by token directly
-        if not matched:
-            db_token = db.query(OtpTokenDB).filter(
-                OtpTokenDB.token_type == "PASSWORD_RESET",
+        auth_token = (
+            db.query(OtpTokenDB)
+            .filter(
+                OtpTokenDB.token_type == "PASSWORD_RESET_AUTH",
+                OtpTokenDB.identifier == str(user.id),
                 OtpTokenDB.is_used == False,
-                (OtpTokenDB.token == payload.reset_token) | (OtpTokenDB.short_code == payload.reset_token.upper())
-            ).first()
-            if db_token and not is_datetime_expired(db_token.expires_at):
-                matched = True
-                resolved_email = db_token.identifier
-                db_token.is_used = True
-                db.commit()
+            )
+            .order_by(OtpTokenDB.created_at.desc())
+            .first()
+        )
+        if not auth_token or is_datetime_expired(auth_token.expires_at):
+            raise HTTPException(status_code=400, detail=invalid_msg)
 
-        # Fallback to in-memory store
-        if not matched:
-            for full_token, data in list(_reset_tokens.items()):
-                if (full_token == payload.reset_token or
-                    full_token[:8].upper() == payload.reset_token.upper()):
-                    if (not email_clean or data["email"] == email_clean) and data["expires"] > datetime.now(timezone.utc):
-                        matched = True
-                        resolved_email = data["email"]
-                        del _reset_tokens[full_token]
-                        break
+        school_ctx = str(user.school_id) if user.school_id else ""
+        token_school_ctx = str(auth_token.school_id) if auth_token.school_id else ""
+        if token_school_ctx != school_ctx:
+            raise HTTPException(status_code=400, detail=invalid_msg)
 
-        if not matched or not resolved_email:
-            raise HTTPException(status_code=400, detail="Invalid or expired reset code. Please request a new one.")
+        expected_auth_digest = _hash_recovery_secret("PASSWORD_RESET_AUTH", str(user.id), school_ctx, payload.reset_authorization or "")
+        if not hmac.compare_digest(auth_token.token, expected_auth_digest):
+            raise HTTPException(status_code=400, detail=invalid_msg)
 
-        user = db.query(UserDB).filter(UserDB.email == resolved_email).first()
-        if not user:
-            school_match = db.query(SchoolDB).filter(
-                (SchoolDB.email == email_clean) |
-                (SchoolDB.code == payload.email.strip().upper())
-            ).first()
-            if school_match:
-                user = db.query(UserDB).filter(
-                    UserDB.school_id == school_match.id,
-                    UserDB.role.ilike("admin")
-                ).first()
+        # Invalidate all recovery codes and reset authorizations for this user
+        db.query(OtpTokenDB).filter(
+            OtpTokenDB.token_type.in_(["PASSWORD_RESET", "PASSWORD_RESET_AUTH"]),
+            OtpTokenDB.identifier == str(user.id),
+            OtpTokenDB.is_used == False,
+        ).update({"is_used": True}, synchronize_session=False)
 
-        if not user:
-            raise HTTPException(status_code=404, detail="Account not found.")
-
-        if len(payload.new_password) < 6:
-            raise HTTPException(status_code=400, detail="Password must be at least 6 characters.")
-
-        new_hash = hash_password(payload.new_password)
-        user.password_hash = new_hash
-
-        # If this user belongs to a school, also sync any other admin accounts (e.g. school email alias)
-        if user.school_id:
-            db.query(UserDB).filter(
-                UserDB.school_id == user.school_id,
-                UserDB.role.ilike("admin")
-            ).update({"password_hash": new_hash})
-
+        # Update password (changing password_hash automatically revokes all existing JWTs via pwd_v)
+        user.password_hash = hash_password(payload.new_password)
+        user.must_reset_password = False
+        user.updated_at = datetime.now(timezone.utc)
         db.commit()
 
-        return {"success": True, "message": "Password has been reset successfully. You can now login with your new password."}
+        return {
+            "success": True,
+            "message": "Password has been reset successfully. Please sign in with your new password.",
+        }
     finally:
         db.close()
 
@@ -706,12 +838,13 @@ def parent_verify_otp(payload: ParentVerifyOtpRequest):
             UserDB.role == "Parent"
         ).first()
 
-        # Check if already linked with students
+        # Check if already linked with approved students
         has_links = False
         if user:
             links = db.query(ParentStudentDB).filter(
                 ParentStudentDB.parent_user_id == user.id,
-                ParentStudentDB.is_verified == True
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
             ).count()
             if links > 0:
                 has_links = True
@@ -734,7 +867,7 @@ def parent_verify_otp(payload: ParentVerifyOtpRequest):
                 "user": build_user_payload(db, user, school),
             }
 
-        # First-time user needs primary mobile confirmation
+        # First-time user needs primary mobile confirmation (if matched by StudentDB phone)
         students = db.query(StudentDB).filter(
             StudentDB.school_id == payload.school_id,
             StudentDB.is_active == True,
@@ -744,6 +877,21 @@ def parent_verify_otp(payload: ParentVerifyOtpRequest):
                 StudentDB.emergency_contact_phone.ilike(f"%{clean_phone}%")
             )
         ).all()
+
+        # If user exists from onboarding access request and has no approved links / no StudentDB phone match,
+        # return restricted PENDING_APPROVAL session so they see their Pending/Rejected status screen.
+        if user and not students:
+            token = create_access_token({
+                "sub": str(user.id),
+                "role": user.role,
+                "school_id": str(user.school_id)
+            })
+            return {
+                "status": "PENDING_APPROVAL",
+                "access_token": token,
+                "token_type": "bearer",
+                "user": build_user_payload(db, user, school),
+            }
 
         return {
             "status": "NEED_PRIMARY_CONFIRMATION",
@@ -862,6 +1010,354 @@ def parent_confirm_primary(payload: ParentConfirmPrimaryRequest):
             "access_token": token,
             "token_type": "bearer",
             "user": build_user_payload(db, user, school),
+        }
+    finally:
+        db.close()
+
+
+# ── Separate Parent Onboarding Workflow (Link Code & Access Request) ─────────
+
+class OnboardingSendOtpRequest(BaseModel):
+    school_id: str
+    phone: str
+    mode: Optional[str] = "link_code"  # link_code | access_request
+
+
+class OnboardingLinkCodeRequest(BaseModel):
+    school_id: str
+    phone: str
+    otp: str
+    parent_name: str
+    admission_no: str
+    relation: Optional[str] = "Guardian"
+    link_code: str
+
+
+class OnboardingAccessRequestPayload(BaseModel):
+    school_id: str
+    phone: str
+    otp: str
+    parent_name: str
+    admission_no: str
+    relation: Optional[str] = "Guardian"
+    reason: str
+
+
+def _verify_onboarding_otp_token(db: Session, school_id: str, clean_phone: str, otp_code: str) -> None:
+    cache_key = f"{school_id}:{clean_phone}"
+    db_token = get_active_otp_token(db, "PARENT_ONBOARDING_OTP", cache_key)
+    if not db_token:
+        raise HTTPException(status_code=400, detail="No active onboarding OTP found. Please request a new verification code.")
+    if is_datetime_expired(db_token.expires_at):
+        db_token.is_used = True
+        db.commit()
+        raise HTTPException(status_code=400, detail="Verification OTP has expired. Please request a new code.")
+    db_token.attempts += 1
+    if db_token.attempts > 5:
+        db_token.is_used = True
+        db.commit()
+        raise HTTPException(status_code=429, detail="Too many invalid OTP attempts. Please request a new verification code.")
+    if db_token.token != (otp_code or "").strip():
+        db.commit()
+        raise HTTPException(status_code=400, detail="Incorrect verification OTP. Please check and try again.")
+    db_token.is_used = True
+    db.commit()
+
+
+def _get_or_create_parent_account(db: Session, school: SchoolDB, clean_phone: str, parent_name: str) -> UserDB:
+    user = db.query(UserDB).filter(
+        UserDB.school_id == school.id,
+        UserDB.phone == clean_phone,
+        UserDB.role == "Parent",
+    ).first()
+    if user:
+        if parent_name and (not user.full_name or user.full_name.startswith("Parent (")):
+            user.full_name = parent_name
+        return user
+
+    pseudo_email = f"{clean_phone}@parent.{school.code.lower()}.eduflow.in"
+    existing_email = db.query(UserDB).filter(UserDB.email == pseudo_email).first()
+    if existing_email:
+        pseudo_email = f"{clean_phone}.{uuid.uuid4().hex[:4]}@parent.{school.code.lower()}.eduflow.in"
+
+    user = UserDB(
+        school_id=school.id,
+        full_name=parent_name,
+        email=pseudo_email,
+        phone=clean_phone,
+        password_hash=hash_password(secrets.token_urlsafe(16)),
+        role="Parent",
+        is_active=True,
+    )
+    db.add(user)
+    db.flush()
+    return user
+
+
+@router.post("/parent/onboarding/send-otp", summary="Send onboarding OTP for unregistered parent verification")
+def parent_onboarding_send_otp(payload: OnboardingSendOtpRequest):
+    """
+    Separate OTP workflow for unregistered parents linking via Parent Link Code or requesting access.
+    Does NOT expose any student information.
+    """
+    clean_phone = validate_phone(payload.phone, required=True, field_name="Mobile Number")
+    db = SessionLocal()
+    try:
+        school = db.query(SchoolDB).filter(SchoolDB.id == payload.school_id, SchoolDB.is_active == True).first()
+        if not school:
+            raise HTTPException(status_code=404, detail="Selected school institution not found.")
+
+        cache_key = f"{school.id}:{clean_phone}"
+        existing_token = get_active_otp_token(db, "PARENT_ONBOARDING_OTP", cache_key)
+        if existing_token and not is_datetime_expired(existing_token.expires_at) and existing_token.token:
+            otp = existing_token.token
+        else:
+            otp = f"{random.randint(100000, 999999)}"
+            save_otp_token(
+                db=db,
+                token_type="PARENT_ONBOARDING_OTP",
+                identifier=cache_key,
+                token=otp,
+                school_id=school.id,
+                expires_in_seconds=300,
+                payload={"mode": payload.mode or "link_code"},
+            )
+
+        sms_sent = False
+        try:
+            from services.sms_service import dispatch_login_otp
+            sms_sent = dispatch_login_otp(to_phone=clean_phone, otp=otp)
+        except Exception as sms_err:
+            logger.error(f"Onboarding SMS OTP dispatch exception: {sms_err}")
+
+        is_dev = settings.DATABASE_URL.startswith("sqlite")
+        if not sms_sent:
+            logger.warning(f"[PARENT ONBOARDING OTP] Mobile: +91{clean_phone} | OTP: {otp}")
+            if not is_dev and settings.effective_sms_api_key:
+                raise HTTPException(status_code=502, detail="Failed to deliver SMS verification code.")
+
+        resp = {
+            "success": True,
+            "message": f"Verification OTP sent to +91 ******{clean_phone[-4:]}",
+            "school_name": school.name,
+        }
+        if is_dev:
+            resp["otp"] = otp
+        return resp
+    finally:
+        db.close()
+
+
+@router.post("/parent/onboarding/link-code", summary="Verify OTP + Parent Link Code and link student")
+def parent_onboarding_link_code(payload: OnboardingLinkCodeRequest):
+    """
+    Verifies mobile OTP ownership and validates Parent Link Code against the selected school
+    and specific student admission_no. Enforces expiration, revocation, and usage restrictions.
+    Never removes or replaces existing authorized guardians.
+    """
+    from models.parent_link_code_db import ParentLinkCodeDB
+    from sqlalchemy import func
+
+    clean_phone = validate_phone(payload.phone, required=True, field_name="Mobile Number")
+    parent_name = validate_full_name(payload.parent_name, field_name="Parent Full Name")
+    adm_no = (payload.admission_no or "").strip()
+    clean_code = (payload.link_code or "").strip().upper()
+    relation = (payload.relation or "Guardian").strip() or "Guardian"
+
+    if not adm_no or not clean_code:
+        raise HTTPException(status_code=400, detail="Admission number and Parent Link Code are required.")
+
+    db = SessionLocal()
+    try:
+        school = db.query(SchoolDB).filter(SchoolDB.id == payload.school_id, SchoolDB.is_active == True).first()
+        if not school:
+            raise HTTPException(status_code=404, detail="Selected school institution not found.")
+
+        _verify_onboarding_otp_token(db, str(school.id), clean_phone, payload.otp)
+
+        student = db.query(StudentDB).filter(
+            StudentDB.school_id == school.id,
+            func.lower(StudentDB.admission_no) == adm_no.lower(),
+            StudentDB.is_active == True,
+        ).first()
+        if not student:
+            raise HTTPException(status_code=404, detail="Student not found in the selected school. Please check the admission number.")
+
+        code_record = db.query(ParentLinkCodeDB).filter(
+            ParentLinkCodeDB.school_id == school.id,
+            ParentLinkCodeDB.student_id == student.id,
+            ParentLinkCodeDB.code == clean_code,
+        ).first()
+        if not code_record:
+            raise HTTPException(status_code=400, detail="Invalid Parent Link Code for this student and school.")
+        if getattr(code_record, "is_revoked", False):
+            raise HTTPException(status_code=400, detail="This Parent Link Code has been revoked by school administration.")
+        if code_record.expires_at and is_datetime_expired(code_record.expires_at):
+            raise HTTPException(status_code=400, detail="This Parent Link Code has expired. Please request a new code from the school.")
+        max_uses = getattr(code_record, "max_uses", 1) or 1
+        use_count = getattr(code_record, "use_count", 0) or 0
+        if code_record.is_used or use_count >= max_uses:
+            raise HTTPException(status_code=400, detail="This Parent Link Code has already been used.")
+
+        user = _get_or_create_parent_account(db, school, clean_phone, parent_name)
+
+        existing_link = db.query(ParentStudentDB).filter(
+            ParentStudentDB.parent_user_id == user.id,
+            ParentStudentDB.student_id == student.id,
+        ).first()
+        if existing_link and existing_link.is_verified and getattr(existing_link, "status", "approved") == "approved":
+            raise HTTPException(status_code=409, detail="This student is already linked to your parent account.")
+
+        if existing_link:
+            existing_link.relation = relation
+            existing_link.is_verified = True
+            existing_link.status = "approved"
+            existing_link.rejection_reason = None
+        else:
+            db.add(ParentStudentDB(
+                parent_user_id=user.id,
+                student_id=student.id,
+                relation=relation,
+                is_primary=False,
+                is_verified=True,
+                status="approved",
+            ))
+
+        code_record.use_count = use_count + 1
+        if code_record.use_count >= max_uses:
+            code_record.is_used = True
+        code_record.used_by_user_id = user.id
+        code_record.used_at = datetime.now(timezone.utc)
+
+        db.commit()
+        db.refresh(user)
+
+        token = create_access_token({
+            "sub": str(user.id),
+            "role": user.role,
+            "school_id": str(user.school_id),
+        })
+        return {
+            "status": "AUTHENTICATED",
+            "access_token": token,
+            "token_type": "bearer",
+            "user": build_user_payload(db, user, school),
+            "student": {
+                "id": str(student.id),
+                "name": student.name,
+                "grade": student.grade,
+                "section": student.section,
+                "admission_no": student.admission_no,
+            },
+            "message": f"Successfully linked to {student.name}!",
+        }
+    finally:
+        db.close()
+
+
+@router.post("/parent/onboarding/request-access", summary="Submit parent access request after OTP verification")
+def parent_onboarding_request_access(payload: OnboardingAccessRequestPayload):
+    """
+    Allows an unregistered parent without a link code to verify mobile OTP and submit
+    an access request for admin review. Does NOT expose student PII before approval.
+    """
+    from sqlalchemy import func
+
+    clean_phone = validate_phone(payload.phone, required=True, field_name="Mobile Number")
+    parent_name = validate_full_name(payload.parent_name, field_name="Parent Full Name")
+    adm_no = (payload.admission_no or "").strip()
+    relation = (payload.relation or "Guardian").strip() or "Guardian"
+    reason = (sanitize_text(payload.reason or "") or "").strip()[:350]
+    if len(reason) < 3:
+        raise HTTPException(status_code=400, detail="Reason for access must be at least 3 characters.")
+
+    if not adm_no:
+        raise HTTPException(status_code=400, detail="Student admission number is required.")
+
+    db = SessionLocal()
+    try:
+        school = db.query(SchoolDB).filter(SchoolDB.id == payload.school_id, SchoolDB.is_active == True).first()
+        if not school:
+            raise HTTPException(status_code=404, detail="Selected school institution not found.")
+
+        _verify_onboarding_otp_token(db, str(school.id), clean_phone, payload.otp)
+
+        student = db.query(StudentDB).filter(
+            StudentDB.school_id == school.id,
+            func.lower(StudentDB.admission_no) == adm_no.lower(),
+            StudentDB.is_active == True,
+        ).first()
+        if not student:
+            raise HTTPException(status_code=404, detail="Unable to locate a matching active admission number at the selected school.")
+
+        user = _get_or_create_parent_account(db, school, clean_phone, parent_name)
+
+        existing_link = db.query(ParentStudentDB).filter(
+            ParentStudentDB.parent_user_id == user.id,
+            ParentStudentDB.student_id == student.id,
+        ).first()
+        if existing_link:
+            cur_status = getattr(existing_link, "status", "approved" if existing_link.is_verified else "pending")
+            if existing_link.is_verified and cur_status == "approved":
+                raise HTTPException(status_code=409, detail="You already have approved access to this student. Please use Registered Parent Login.")
+            if cur_status == "pending":
+                raise HTTPException(status_code=409, detail="An access request for this student is already pending school approval.")
+            # Allow re-request if previously rejected/revoked
+            existing_link.status = "pending"
+            existing_link.is_verified = False
+            existing_link.relation = relation
+            existing_link.request_reason = reason
+            existing_link.rejection_reason = None
+            link_obj = existing_link
+        else:
+            link_obj = ParentStudentDB(
+                parent_user_id=user.id,
+                student_id=student.id,
+                relation=relation,
+                is_primary=False,
+                is_verified=False,
+                status="pending",
+                request_reason=reason,
+            )
+            db.add(link_obj)
+
+        db.commit()
+        db.refresh(user)
+
+        # Notify school admins
+        try:
+            from services.notification_service import dispatch_multi_channel_notification
+            admins = db.query(UserDB).filter(UserDB.school_id == school.id, UserDB.role == "Admin").all()
+            for adm_user in admins:
+                dispatch_multi_channel_notification(
+                    db=db,
+                    school_id=str(school.id),
+                    user_id=str(adm_user.id),
+                    title="New Parent Access Request",
+                    message=f"{parent_name} (+91 {clean_phone}) requested {relation} access for Admission #{student.admission_no}.",
+                    event_type="PARENT_ACCESS_REQUESTED",
+                    payload={"link_id": str(link_obj.id)},
+                )
+        except Exception:
+            pass
+
+        token = create_access_token({
+            "sub": str(user.id),
+            "role": user.role,
+            "school_id": str(user.school_id),
+        })
+        return {
+            "status": "PENDING_APPROVAL",
+            "access_token": token,
+            "token_type": "bearer",
+            "user": build_user_payload(db, user, school),
+            "request": {
+                "link_id": str(link_obj.id),
+                "admission_no": student.admission_no,
+                "school_name": school.name,
+                "status": "pending",
+            },
+            "message": "Your access request has been submitted for school administrator approval.",
         }
     finally:
         db.close()

@@ -21,6 +21,7 @@ class HomeworkDB(Base):
     description = Column(Text, nullable=False)
     due_date = Column(Date, nullable=False)
     priority = Column(String(20), default="MEDIUM", nullable=False) # "LOW", "MEDIUM", "HIGH"
+    submission_mode = Column(String(30), default="ONLINE_UPLOAD", nullable=False) # "ONLINE_UPLOAD" | "MANUAL_IN_SCHOOL"
     attachment_url = Column(String(500), nullable=True)
     is_active = Column(Boolean, default=True, nullable=False)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)
@@ -41,6 +42,10 @@ class HomeworkSubmissionDB(Base):
     student_id = Column(GUID, ForeignKey("students.id", ondelete="CASCADE"), nullable=False, index=True)
     status = Column(String(20), default="NOT_SUBMITTED", nullable=False) # "SUBMITTED", "LATE", "NOT_SUBMITTED", "GRADED"
     submitted_at = Column(DateTime(timezone=True), nullable=True)
+    submission_file_url = Column(String(500), nullable=True)
+    submission_file_name = Column(String(255), nullable=True)
+    is_approved = Column(Boolean, default=False, nullable=False)
+    approved_at = Column(DateTime(timezone=True), nullable=True)
     remarks = Column(Text, nullable=True)
     grade_value = Column(String(10), nullable=True) # "A", "B+", etc.
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)

@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     JWT_SECRET_KEY: str = "change-this-in-production-super-secret-key-2024"
     JWT_ALGORITHM: str = "HS256"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24  # 1 day
+    PASSWORD_RESET_EXPIRE_SECONDS: int = 300  # 5 minutes
+    PASSWORD_RESET_MAX_ATTEMPTS: int = 5
 
     # ── EMAIL (Resend) ────────────────────────
     RESEND_API_KEY: str | None = None

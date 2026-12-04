@@ -250,7 +250,23 @@ def get_weekly_executive_report(
         "resolved_tickets": resolved_tickets,
     }
 
-    ai_briefing = generate_weekly_executive_summary(kpi_payload)
+    from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
+
+    def _fallback_briefing() -> str:
+        return (
+            f"Weekly Executive Summary for {school_name}: "
+            f"{total_students} active students, {total_teachers} faculty members, "
+            f"{avg_att_rate}% average 7-day attendance, "
+            f"INR {round(float(weekly_paid), 2):,.0f} collected this week "
+            f"(INR {total_pending:,.0f} pending), "
+            f"{critical_risks + high_risks} high/critical risk cases, and {open_tickets} open tickets."
+        )
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            ai_briefing = pool.submit(generate_weekly_executive_summary, kpi_payload).result(timeout=5.0)
+    except (FuturesTimeoutError, Exception):
+        ai_briefing = _fallback_briefing()
 
     return {
         "status": "success",

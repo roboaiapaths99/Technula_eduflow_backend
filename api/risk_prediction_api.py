@@ -27,7 +27,6 @@ from auth.plan_guard import require_feature
 router = APIRouter(
     prefix="/risk",
     tags=["AI Risk Prediction"],
-    dependencies=[Depends(require_feature("risk_prediction"))],
 )
 
 
@@ -59,14 +58,20 @@ def compute_student_risk_profile(student: StudentDB, db: Session) -> Dict[str, A
         Subject, Mark.subject_id == Subject.id
     ).filter(
         Mark.student_id == student.id,
-        Mark.school_id == student.school_id
-    ).order_by(Exam.term.asc(), Exam.name.asc()).all()
+        Mark.school_id == student.school_id,
+        Mark.entry_status == "ENTERED",
+        Mark.marks_obtained.isnot(None),
+    ).order_by(Exam.date.asc(), Exam.created_at.asc()).all()
 
     exam_scores: Dict[str, List[float]] = {}
     subject_scores: Dict[str, List[float]] = {}
 
     for mark, exam, subject in marks_rows:
-        pct = (mark.marks_obtained / mark.max_marks * 100) if mark.max_marks > 0 else 0.0
+        if (mark.entry_status or "").upper() != "ENTERED" or mark.marks_obtained is None:
+            continue
+        if not mark.max_marks or mark.max_marks <= 0:
+            continue
+        pct = (mark.marks_obtained / mark.max_marks * 100)
         exam_scores.setdefault(exam.name, []).append(pct)
         subject_scores.setdefault(subject.name, []).append(pct)
 
@@ -99,9 +104,11 @@ def compute_student_risk_profile(student: StudentDB, db: Session) -> Dict[str, A
         risk_points += 20.0
         risk_factors.append(f"Warning: Attendance ({attendance_pct:.1f}%) shows concerning irregularity.")
 
-    if latest_avg < 50.0:
-        risk_points += 40.0
-        risk_factors.append(f"Critical: Overall score average ({latest_avg:.1f}%) is in the fail/remedial danger zone.")
+    any_exam_below_50 = [ea for ea in exam_averages if ea["avg"] < 50.0]
+    if latest_avg < 50.0 or any_exam_below_50:
+        risk_points += 60.0
+        low_ea = any_exam_below_50[-1] if any_exam_below_50 else {"exam": "Latest Exam", "avg": latest_avg}
+        risk_factors.append(f"Critical: Score average in {low_ea['exam']} ({low_ea['avg']:.1f}%) is below 50%.")
     elif latest_avg < 70.0:
         risk_points += 25.0
         risk_factors.append(f"Warning: Overall academic score ({latest_avg:.1f}%) is below expected standard.")
@@ -136,12 +143,14 @@ def compute_student_risk_profile(student: StudentDB, db: Session) -> Dict[str, A
             "timeline": "Within 48 hours"
         })
     if weak_subjects:
-        for ws in weak_subjects:
-            recommendations.append({
-                "type": "SUBJECT_REMEDIATION",
-                "action": f"Provide structured concept reinforcement modules and descriptive question drills in {ws['subject']}.",
-                "timeline": "Next 2 weeks"
-            })
+        sorted_weak = sorted(weak_subjects, key=lambda w: w["average_score"])
+        top_names = ", ".join(w["subject"] for w in sorted_weak[:3])
+        extra = f" (+{len(sorted_weak) - 3} more)" if len(sorted_weak) > 3 else ""
+        recommendations.append({
+            "type": "SUBJECT_REMEDIATION",
+            "action": f"Focus concept reinforcement and remedial practice on {top_names}{extra}.",
+            "timeline": "Next 2 weeks"
+        })
     if trend_velocity < -5.0:
         recommendations.append({
             "type": "MENTOR_COUNSELING",
@@ -155,6 +164,8 @@ def compute_student_risk_profile(student: StudentDB, db: Session) -> Dict[str, A
             "action": "Encourage participation in Science & Math Olympiads and peer-tutoring leadership.",
             "timeline": "Ongoing"
         })
+
+    recommendations = recommendations[:3]
 
     return {
         "student_id": str(student.id),
@@ -180,7 +191,7 @@ def compute_student_risk_profile(student: StudentDB, db: Session) -> Dict[str, A
 def predict_school_risk(
     school_id: Optional[str] = None,
     grade: Optional[str] = None,
-    current_user: UserDB = Depends(require_role(["Admin", "Teacher"])),
+    current_user: UserDB = Depends(require_role(["Admin", "Teacher", "ClassTeacher", "SubjectTeacher", "Principal"])),
     db: Session = Depends(get_db)
 ):
     target_school_id = _get_effective_school_id(current_user, school_id)
@@ -240,7 +251,7 @@ def predict_student_risk(
 @router.post("/interventions/log")
 def log_risk_intervention(
     payload: dict,
-    current_user: UserDB = Depends(require_role(["Admin", "Teacher"])),
+    current_user: UserDB = Depends(require_role(["Admin", "Teacher", "ClassTeacher", "SubjectTeacher", "Principal"])),
     db: Session = Depends(get_db)
 ):
     target_school_id = _get_effective_school_id(current_user)

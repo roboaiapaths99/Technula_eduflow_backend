@@ -48,6 +48,7 @@ from .birthday_api import router as birthday_router
 from .broadcast_api import router as broadcast_router
 from .reports_api import router as reports_router
 from .realtime_api import router as realtime_router
+from .exam_api import router as exam_router
 
 api_router = APIRouter()
 
@@ -106,4 +107,5 @@ api_router.include_router(birthday_router)
 api_router.include_router(broadcast_router)
 api_router.include_router(reports_router)
 api_router.include_router(realtime_router)
+api_router.include_router(exam_router)
 

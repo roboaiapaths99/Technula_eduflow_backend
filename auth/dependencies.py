@@ -16,6 +16,7 @@ from jose import jwt, JWTError
 from db.session import SessionLocal
 from core.config import settings
 from models.user_db import UserDB
+from auth.auth_service import compute_password_version
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
 
@@ -42,7 +43,13 @@ def get_current_user_optional(
         user_id = payload.get("sub")
         if not user_id:
             return None
-        return db.query(UserDB).filter(UserDB.id == user_id).first()
+        user = db.query(UserDB).filter(UserDB.id == user_id).first()
+        if not user or not user.is_active or getattr(user, "deleted_at", None) is not None:
+            return None
+        token_pwd_v = payload.get("pwd_v")
+        if token_pwd_v and token_pwd_v != compute_password_version(user.password_hash):
+            return None
+        return user
     except Exception:
         return None
 
@@ -67,8 +74,15 @@ def get_current_user(
     if not user:
         raise HTTPException(status_code=401, detail="User not found")
 
+    if not user.is_active or getattr(user, "deleted_at", None) is not None:
+        raise HTTPException(status_code=401, detail="Account has been deactivated or deleted")
+
+    token_pwd_v = payload.get("pwd_v")
+    if token_pwd_v and token_pwd_v != compute_password_version(user.password_hash):
+        raise HTTPException(status_code=401, detail="Session expired due to password change. Please sign in again.")
+
     # Block suspended schools — except SuperAdmin who isn't tied to a school
-    if user.role != "SuperAdmin" and user.school_id:
+    if (user.role or "").strip().lower() != "superadmin" and user.school_id:
         from models.school import SchoolDB
         school = db.query(SchoolDB).filter(SchoolDB.id == user.school_id).first()
         if school and getattr(school, "is_suspended", False):
@@ -122,7 +136,7 @@ def require_role(roles: List[str]):
 def require_super_admin():
     """Only the SaaS platform owner (SuperAdmin) can access."""
     def _guard(user: UserDB = Depends(get_current_user)) -> UserDB:
-        if (user.role or "").strip() != "SuperAdmin":
+        if (user.role or "").strip().lower() != "superadmin":
             raise HTTPException(status_code=403, detail="SuperAdmin access required")
         return user
     return _guard

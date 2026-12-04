@@ -21,9 +21,14 @@ class ConnectionManager:
         # Maps conversation_id -> Set of active WebSockets
         self.conversation_connections: Dict[str, Set[WebSocket]] = {}
         self._lock = asyncio.Lock()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     async def connect(self, websocket: WebSocket, user_id: str, school_id: Optional[str] = None):
         await websocket.accept()
+        try:
+            self._loop = asyncio.get_running_loop()
+        except RuntimeError:
+            pass
         async with self._lock:
             # Register user
             if user_id not in self.user_connections:
@@ -123,18 +128,42 @@ class ConnectionManager:
                     self.conversation_connections.get(conversation_id, set()).discard(d)
 
     def dispatch_sync(self, coro):
-        """Safe non-blocking helper to schedule async broadcast from sync FastAPI routes."""
+        """Safe non-blocking helper to schedule async broadcast from sync FastAPI routes/threads."""
+        if not self.user_connections and not self.school_connections and not self.conversation_connections:
+            coro.close()
+            return
         try:
+            if self._loop and self._loop.is_running():
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if running is self._loop:
+                    asyncio.create_task(coro)
+                else:
+                    asyncio.run_coroutine_threadsafe(coro, self._loop)
+                return
+
             loop = asyncio.get_event_loop()
             if loop.is_running():
                 asyncio.create_task(coro)
             else:
                 loop.run_until_complete(coro)
-        except RuntimeError:
-            # New thread or no loop running
-            asyncio.run(coro)
         except Exception as e:
+            try:
+                coro.close()
+            except Exception:
+                pass
             logger.warning(f"Error dispatching websocket event: {e}")
+
+    def emit_school_data_updated(self, school_id: Any, resource: str, extra: Optional[Dict[str, Any]] = None):
+        """Broadcasts a lightweight DATA_UPDATED invalidation event to all connected clients in a school."""
+        if not school_id:
+            return
+        payload: Dict[str, Any] = {"type": "DATA_UPDATED", "resource": resource}
+        if extra:
+            payload.update(extra)
+        self.dispatch_sync(self.broadcast_to_school(str(school_id), payload))
 
 
 # Global Singleton Manager
