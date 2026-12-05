@@ -49,6 +49,19 @@ class Settings(BaseSettings):
 
     # ── MULTI-TENANT PAYMENT ENCRYPTION (SCHOOL FEE CREDENTIALS) ─────────
     PAYMENT_ENCRYPTION_KEY: str = "school-os-aes256-secret-encryption-key-32b!"
+    EXAM_SHEET_ENCRYPTION_KEY: str | None = None
+
+    @property
+    def is_dev(self) -> bool:
+        return (self.DATABASE_URL or "").startswith("sqlite")
+
+    def validate_production_secrets(self) -> None:
+        if self.is_dev:
+            return
+        if self.JWT_SECRET_KEY == "change-this-in-production-super-secret-key-2024":
+            raise RuntimeError("JWT_SECRET_KEY must be changed from the default value in production")
+        if self.PAYMENT_ENCRYPTION_KEY == "school-os-aes256-secret-encryption-key-32b!":
+            raise RuntimeError("PAYMENT_ENCRYPTION_KEY must be changed from the default value in production")
 
     # ── PAYU INDIA (SAAS PLATFORM SUBSCRIPTIONS) ─────────────────────────
     PAYU_KEY: str | None = None

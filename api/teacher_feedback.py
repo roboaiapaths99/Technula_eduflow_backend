@@ -9,6 +9,7 @@ from db.session import SessionLocal
 from models.teacher_feedback import TeacherFeedback
 from models.student_db import StudentDB
 from models.teacher_assignment_db import TeacherAssignmentDB
+from models.parent_student_db import ParentStudentDB
 from auth.dependencies import require_role
 
 router = APIRouter()
@@ -29,6 +30,9 @@ def _ensure_teacher_feedback_schema(db: Session) -> None:
         return
 
     try:
+        if db.bind and db.bind.dialect.name != "sqlite":
+            _MIGRATED = True
+            return
         cols = db.execute(text("PRAGMA table_info(teacher_feedback)")).fetchall()
         col_names = {c[1] for c in cols}
 
@@ -60,15 +64,33 @@ def get_db():
 
 
 class TeacherFeedbackUpsert(BaseModel):
-    student_id: int
-    exam_id: int
+    student_id: str
+    exam_id: str
     remark: str
     note: Optional[str] = None
 
 
 def _enforce_teacher_assignment(user, student: StudentDB, db: Session):
-    role = (getattr(user, "role", "") or "").lower()
+    role = (getattr(user, "role", "") or "").strip().lower()
+    if role == "superadmin":
+        return
+    if not getattr(user, "school_id", None) or str(user.school_id) != str(student.school_id):
+        raise HTTPException(status_code=403, detail="Access denied: cross-tenant student")
     if role == "admin":
+        return
+
+    if role == "parent":
+        ok = (
+            db.query(ParentStudentDB)
+            .filter(
+                ParentStudentDB.parent_user_id == user.id,
+                ParentStudentDB.student_id == student.id,
+                ParentStudentDB.is_verified == True,
+            )
+            .first()
+        )
+        if not ok:
+            raise HTTPException(status_code=403, detail="Access denied for this student")
         return
 
     if role == "teacher":
@@ -158,10 +180,10 @@ def upsert_teacher_feedback(
 
 @router.get("/feedback")
 def read_teacher_feedback(
-    student_id: int,
-    exam_id: int,
+    student_id: str,
+    exam_id: str,
     db: Session = Depends(get_db),
-    user=Depends(require_role(["Teacher", "Admin","Parent"])),
+    user=Depends(require_role(["Teacher", "Admin", "Parent"])),
 ):
     student = db.query(StudentDB).filter(StudentDB.id == student_id).first()
     if not student:

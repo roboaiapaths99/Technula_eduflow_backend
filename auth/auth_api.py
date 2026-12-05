@@ -58,6 +58,7 @@ class ParentConfirmPrimaryRequest(BaseModel):
     school_id: str
     phone: str
     otp: Optional[str] = None
+    confirmation_token: Optional[str] = None
     student_ids: Optional[List[str]] = None
 
 
@@ -707,7 +708,7 @@ def parent_send_otp(payload: ParentSendOtpRequest):
         if existing_token and not is_datetime_expired(existing_token.expires_at) and existing_token.token:
             otp = existing_token.token
         else:
-            otp = f"{random.randint(100000, 999999)}"
+            otp = f"{100000 + secrets.randbelow(900000)}"
             save_otp_token(
                 db=db,
                 token_type="PARENT_OTP",
@@ -745,9 +746,10 @@ def parent_send_otp(payload: ParentSendOtpRequest):
 
         is_dev = settings.DATABASE_URL.startswith("sqlite")
         if not sms_sent:
-            logger.warning(f"============================================================")
-            logger.warning(f"[PARENT OTP] Mobile: +91{clean_phone} | OTP: {otp}")
-            logger.warning(f"============================================================")
+            if is_dev:
+                logger.warning(f"[PARENT OTP][DEV] Mobile: +91******{clean_phone[-4:]} | OTP: {otp}")
+            else:
+                logger.warning(f"[PARENT OTP] SMS delivery failed for +91******{clean_phone[-4:]}")
             if not is_dev and settings.effective_sms_api_key:
                 raise HTTPException(
                     status_code=502,
@@ -893,8 +895,28 @@ def parent_verify_otp(payload: ParentVerifyOtpRequest):
                 "user": build_user_payload(db, user, school),
             }
 
+        confirm_jti = secrets.token_urlsafe(24)
+        save_otp_token(
+            db,
+            "PARENT_PRIMARY_CONFIRMED",
+            f"{payload.school_id}:{clean_phone}",
+            confirm_jti,
+            expires_in_seconds=600,
+            school_id=payload.school_id,
+        )
+        confirmation_token = create_access_token(
+            {
+                "purpose": "parent_primary_confirm",
+                "school_id": str(payload.school_id),
+                "phone": clean_phone,
+                "jti": confirm_jti,
+            },
+            expires_minutes=10,
+        )
+
         return {
             "status": "NEED_PRIMARY_CONFIRMATION",
+            "confirmation_token": confirmation_token,
             "phone": clean_phone,
             "school_id": payload.school_id,
             "school_name": school.name if school else "School",
@@ -928,6 +950,67 @@ def parent_confirm_primary(payload: ParentConfirmPrimaryRequest):
         school = db.query(SchoolDB).filter(SchoolDB.id == payload.school_id).first()
         if not school:
             raise HTTPException(status_code=404, detail="School not found")
+
+        cache_key = f"{school.id}:{clean_phone}"
+        verified_via_token = False
+
+        if payload.confirmation_token:
+            from jose import jwt as jose_jwt, JWTError
+            try:
+                claims = jose_jwt.decode(
+                    payload.confirmation_token,
+                    settings.JWT_SECRET_KEY,
+                    algorithms=[settings.JWT_ALGORITHM],
+                )
+            except JWTError:
+                raise HTTPException(status_code=401, detail="Invalid or expired confirmation session. Please verify OTP again.")
+            if (
+                claims.get("purpose") != "parent_primary_confirm"
+                or str(claims.get("school_id")) != str(school.id)
+                or claims.get("phone") != clean_phone
+                or not claims.get("jti")
+            ):
+                raise HTTPException(status_code=401, detail="Invalid confirmation token for this mobile number.")
+
+            confirm_entry = get_active_otp_token(db, "PARENT_PRIMARY_CONFIRMED", cache_key)
+            if not confirm_entry or is_datetime_expired(confirm_entry.expires_at) or confirm_entry.token != claims.get("jti"):
+                raise HTTPException(status_code=401, detail="Confirmation session expired or already used. Please verify OTP again.")
+            confirm_entry.is_used = True
+            db.commit()
+            verified_via_token = True
+
+        if not verified_via_token:
+            if not payload.otp or not payload.otp.strip():
+                raise HTTPException(status_code=401, detail="OTP verification is required before confirming primary contact.")
+            db_token = get_active_otp_token(db, "PARENT_OTP", cache_key)
+            otp_entry = _parent_otps.get(cache_key)
+            if not db_token and not otp_entry:
+                raise HTTPException(status_code=400, detail="No active verification code found. Please request a new OTP.")
+            if db_token:
+                if is_datetime_expired(db_token.expires_at):
+                    db_token.is_used = True
+                    db.commit()
+                    raise HTTPException(status_code=400, detail="OTP has expired. Please request a new code.")
+                db_token.attempts += 1
+                if db_token.attempts > 5:
+                    db_token.is_used = True
+                    db.commit()
+                    raise HTTPException(status_code=429, detail="Too many invalid attempts. Please request a new code.")
+                if db_token.token != payload.otp.strip():
+                    db.commit()
+                    raise HTTPException(status_code=400, detail="Incorrect verification code.")
+                db_token.is_used = True
+                db.commit()
+            else:
+                if otp_entry["expires"] < datetime.now(timezone.utc):
+                    del _parent_otps[cache_key]
+                    raise HTTPException(status_code=400, detail="OTP has expired. Please request a new code.")
+                otp_entry["attempts"] += 1
+                if otp_entry["attempts"] > 5:
+                    del _parent_otps[cache_key]
+                    raise HTTPException(status_code=429, detail="Too many invalid attempts. Please request a new code.")
+                if otp_entry["otp"] != payload.otp.strip():
+                    raise HTTPException(status_code=400, detail="Incorrect verification code.")
 
         # Find or create User
         user = db.query(UserDB).filter(
@@ -1112,7 +1195,7 @@ def parent_onboarding_send_otp(payload: OnboardingSendOtpRequest):
         if existing_token and not is_datetime_expired(existing_token.expires_at) and existing_token.token:
             otp = existing_token.token
         else:
-            otp = f"{random.randint(100000, 999999)}"
+            otp = f"{100000 + secrets.randbelow(900000)}"
             save_otp_token(
                 db=db,
                 token_type="PARENT_ONBOARDING_OTP",

@@ -45,13 +45,15 @@ router = APIRouter(
 STORAGE_DIR = Path(__file__).resolve().parent.parent / "encrypted_storage" / "exam_sheets"
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
 
-_secret_raw = (getattr(settings, "JWT_SECRET_KEY", None) or "technula-eduflow-secure-secret-key-32").encode()
-_master_key = base64.urlsafe_b64encode((_secret_raw * 2)[:32])
+import hashlib
+
+_secret_raw = (getattr(settings, "EXAM_SHEET_ENCRYPTION_KEY", None) or settings.JWT_SECRET_KEY).encode("utf-8")
+_master_key = base64.urlsafe_b64encode(hashlib.sha256(_secret_raw).digest())
 cipher = Fernet(_master_key)
 
 
 def _get_effective_school_id(user: UserDB, school_id_override: Optional[str] = None) -> str:
-    if (user.role or "").strip() == "SuperAdmin" and school_id_override:
+    if (user.role or "").strip().lower() == "superadmin" and school_id_override:
         return school_id_override
     if not user.school_id:
         raise HTTPException(status_code=403, detail="User is not assigned to any school")
@@ -122,9 +124,12 @@ async def upload_student_exam_sheet(
     raw_bytes = await file.read()
     if len(raw_bytes) == 0:
         raise HTTPException(status_code=400, detail="Uploaded file is empty")
+    if len(raw_bytes) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Uploaded file exceeds 10MB limit")
 
-    # 1. Run OCR check
-    ocr_result = perform_ocr_header_extraction(raw_bytes)
+    # 1. Run OCR check in threadpool to avoid blocking the async event loop
+    from fastapi.concurrency import run_in_threadpool
+    ocr_result = await run_in_threadpool(perform_ocr_header_extraction, raw_bytes)
     detected_adm = ocr_result["detected_admission_no"]
 
     # 2. Mistake prevention check

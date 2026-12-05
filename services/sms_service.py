@@ -146,7 +146,8 @@ def send_dlt_sms(
                 })
                 return True
     except Exception as e:
-        logger.error(f"[SMS DLT] Failed to dispatch SMS to +91{clean_phone}: {e}")
+        safe_err = str(e).replace(api_key, "***") if api_key else str(e)
+        logger.error(f"[SMS DLT] Failed to dispatch SMS to +91{clean_phone}: {safe_err}")
         log_mongo_document("sms_logs", {
             "to": f"+91{clean_phone}",
             "sender_id": sender_id,
@@ -154,7 +155,7 @@ def send_dlt_sms(
             "te_id": te_id,
             "mode": "LIVE",
             "status": "FAILED",
-            "error": str(e),
+            "error": safe_err,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         })
         return False

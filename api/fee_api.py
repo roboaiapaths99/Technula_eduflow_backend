@@ -35,8 +35,9 @@ from models.school_payment_config_db import SchoolPaymentConfigDB
 from models.fee_structure_db import FeeStructureDB
 from models.fee_payment_db import FeePaymentDB
 from models.parent_student_db import ParentStudentDB
+from core.config import settings
 from core.security import encrypt_credential, decrypt_credential
-from auth.dependencies import get_current_user, require_role
+from auth.dependencies import get_current_user, get_current_user_optional, require_role, require_school_match
 from auth.plan_guard import require_feature
 
 router = APIRouter(
@@ -1584,20 +1585,63 @@ def get_fee_receipt(
     }
 
 
+def _verify_receipt_sig(school_id: str, receipt_no: str, sig: str) -> bool:
+    expected = hmac.new(
+        settings.JWT_SECRET_KEY.encode(),
+        f"receipt:{school_id}:{receipt_no}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:24]
+    return hmac.compare_digest(sig, expected)
+
+
+def _authorize_receipt_access(
+    db: Session,
+    payment: FeePaymentDB,
+    user: Optional[UserDB],
+    sig: Optional[str],
+    school_id: Optional[str],
+):
+    if school_id and str(payment.school_id) != str(school_id):
+        raise HTTPException(status_code=404, detail="Receipt not found")
+    if user is not None:
+        require_school_match(user, str(payment.school_id))
+        if (user.role or "").strip().lower() == "parent":
+            linked = db.query(ParentStudentDB).filter(
+                ParentStudentDB.parent_user_id == user.id,
+                ParentStudentDB.student_id == payment.student_id,
+                ParentStudentDB.is_verified == True,
+            ).first()
+            if not linked:
+                raise HTTPException(status_code=403, detail="Access denied for this receipt")
+        return
+    if sig and _verify_receipt_sig(str(payment.school_id), payment.receipt_no, sig):
+        return
+    raise HTTPException(status_code=401, detail="Authentication or valid verification signature required")
+
+
 # ── Official Printable Fee Receipt (HTML / PDF) ───────────────
 @router.get("/receipts/{receipt_no:path}/html")
 def get_fee_receipt_html(
     receipt_no: str,
-    token: Optional[str] = Query(None),
+    sig: Optional[str] = Query(None),
+    school_id: Optional[str] = Query(None),
+    user: Optional[UserDB] = Depends(get_current_user_optional),
     db: Session = Depends(get_db)
 ):
     """
     Renders official, printable HTML fee receipt with school header, logo, stamp & signature.
-    Uses custom template if uploaded by the school; otherwise renders standard verified CBSE receipt.
+    Requires authenticated user (matching school & student ownership) or signed verification `sig`.
     """
-    payment = db.query(FeePaymentDB).filter(FeePaymentDB.receipt_no == receipt_no).first()
+    q = db.query(FeePaymentDB).filter(FeePaymentDB.receipt_no == receipt_no)
+    if user and (user.role or "").strip().lower() != "superadmin" and user.school_id:
+        q = q.filter(FeePaymentDB.school_id == user.school_id)
+    elif school_id:
+        q = q.filter(FeePaymentDB.school_id == school_id)
+    payment = q.first()
     if not payment:
         raise HTTPException(status_code=404, detail="Receipt not found")
+
+    _authorize_receipt_access(db, payment, user, sig, school_id)
 
     student = db.query(StudentDB).filter(StudentDB.id == payment.student_id).first()
     school = db.query(SchoolDB).filter(SchoolDB.id == payment.school_id).first()
@@ -1651,16 +1695,29 @@ def get_fee_receipt_html(
 @router.get("/verify-receipt/{receipt_no:path}")
 def verify_receipt_authenticity(
     receipt_no: str,
-    token: Optional[str] = None,
+    sig: Optional[str] = Query(None),
+    school_id: Optional[str] = Query(None),
+    user: Optional[UserDB] = Depends(get_current_user_optional),
     db: Session = Depends(get_db)
 ):
     """
-    Publicly accessible verification endpoint scanned via smartphone camera.
-    Returns cryptographic confirmation of authentic school fee receipt.
+    Verification endpoint scanned via QR code or authenticated portal.
+    Requires authenticated user or signed verification `sig`.
     """
-    payment = db.query(FeePaymentDB).filter(FeePaymentDB.receipt_no == receipt_no).first()
+    q = db.query(FeePaymentDB).filter(FeePaymentDB.receipt_no == receipt_no)
+    if user and (user.role or "").strip().lower() != "superadmin" and user.school_id:
+        q = q.filter(FeePaymentDB.school_id == user.school_id)
+    elif school_id:
+        q = q.filter(FeePaymentDB.school_id == school_id)
+    payment = q.first()
     if not payment:
         raise HTTPException(status_code=404, detail="Receipt not found or invalid QR code")
+
+    _authorize_receipt_access(db, payment, user, sig, school_id)
+
+    gw_status = (payment.gateway_status or "").strip().upper()
+    if gw_status in ("FAILED", "PENDING_VERIFICATION", "CANCELLED"):
+        raise HTTPException(status_code=400, detail=f"Receipt payment status is {gw_status}, not verified")
 
     student = db.query(StudentDB).filter(StudentDB.id == payment.student_id).first()
     school = db.query(SchoolDB).filter(SchoolDB.id == payment.school_id).first()

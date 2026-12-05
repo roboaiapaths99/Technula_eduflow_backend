@@ -127,6 +127,9 @@ def _ensure_teacher_feedback_schema(db: Session) -> None:
     if _TF_SCHEMA_READY:
         return
     try:
+        if db.bind and db.bind.dialect.name != "sqlite":
+            _TF_SCHEMA_READY = True
+            return
         cols = db.execute(text("PRAGMA table_info(teacher_feedback)")).fetchall()
         col_names = {c[1] for c in cols}
         if "teacher_user_id" not in col_names:
@@ -166,13 +169,19 @@ def _resolve_exam_id(db: Session, exam_name: str, exam_date_iso: str) -> int | N
         return None
 
 
-def _get_subject_names(db: Session) -> List[str]:
-    rows = db.query(Subject).order_by(Subject.name.asc()).all()
+def _get_subject_names(db: Session, school_id: Optional[str] = None) -> List[str]:
+    q = db.query(Subject)
+    if school_id:
+        q = q.filter(Subject.school_id == school_id)
+    rows = q.order_by(Subject.name.asc()).all()
     return [str(s.name) for s in rows]
 
 
-def _get_all_admission_nos(db: Session) -> set[str]:
-    rows = db.query(StudentDB.admission_no).all()
+def _get_all_admission_nos(db: Session, school_id: Optional[str] = None) -> set[str]:
+    q = db.query(StudentDB.admission_no)
+    if school_id:
+        q = q.filter(StudentDB.school_id == school_id)
+    rows = q.all()
     return {r[0] for r in rows if r and r[0]}
 
 
@@ -196,14 +205,14 @@ def _parse_exam_date(s: str) -> date:
     raise ValueError(f"invalid date: {s}")
 
 
-def _make_template_csv() -> str:
+def _make_template_csv(school_id: Optional[str] = None) -> str:
     db = _db()
     try:
-        subjects = _get_subject_names(db)
+        subjects = _get_subject_names(db, school_id)
         if not subjects:
             raise HTTPException(status_code=400, detail="No subjects found in DB. Admin must add subjects first.")
 
-        adm_nos = sorted(list(_get_all_admission_nos(db)))
+        adm_nos = sorted(list(_get_all_admission_nos(db, school_id)))
         example_adm = adm_nos[0] if adm_nos else "GVPS-6A-001"
 
         cols = ["admission_no", "exam_name", "exam_date", *subjects, "max_score"]
@@ -242,7 +251,7 @@ def _enforce_teacher_assigned_to_class(user, grade: str, section: str, db: Sessi
 def download_template(
     user=Depends(require_role(["Teacher", "Admin"])),
 ):
-    csv_text = _make_template_csv()
+    csv_text = _make_template_csv(getattr(user, "school_id", None))
     return PlainTextResponse(
         content=csv_text,
         media_type="text/csv",
@@ -307,12 +316,13 @@ async def upload_marks_csv(
         raise HTTPException(status_code=400, detail=f"Missing columns: {missing}")
 
     db = _db()
+    school_id = getattr(user, "school_id", None)
     try:
-        db_subjects = _get_subject_names(db)
+        db_subjects = _get_subject_names(db, school_id)
         if not db_subjects:
             raise HTTPException(status_code=400, detail="No subjects found in DB. Admin must add subjects first.")
 
-        allowed_adm = _get_all_admission_nos(db)
+        allowed_adm = _get_all_admission_nos(db, school_id)
 
         csv_fields = set(reader.fieldnames or [])
         csv_subjects = sorted(list(csv_fields - required))
@@ -401,11 +411,13 @@ async def upload_marks_csv(
             if not uniq_adm:
                 raise HTTPException(status_code=400, detail="No valid rows to upload")
 
-            st_rows = (
-                db.query(StudentDB.admission_no, StudentDB.grade, StudentDB.section)
-                .filter(StudentDB.admission_no.in_(uniq_adm))
-                .all()
+            school_id = getattr(user, "school_id", None)
+            st_q = db.query(StudentDB.admission_no, StudentDB.grade, StudentDB.section).filter(
+                StudentDB.admission_no.in_(uniq_adm)
             )
+            if school_id:
+                st_q = st_q.filter(StudentDB.school_id == school_id)
+            st_rows = st_q.all()
             adm_to_class = {r[0]: (str(r[1]), str(r[2])) for r in st_rows if r and r[0]}
             class_set = {adm_to_class.get(a) for a in uniq_adm if a in adm_to_class}
 
@@ -468,18 +480,17 @@ def class_marks(
     try:
         _enforce_teacher_assigned_to_class(user, grade, section, db)
 
-        subjects = _get_subject_names(db)
+        school_id = getattr(user, "school_id", None)
+        subjects = _get_subject_names(db, school_id)
         if not subjects:
             raise HTTPException(status_code=400, detail="No subjects found in DB. Admin must add subjects first.")
 
-        students = (
-            db.query(StudentDB)
-            .filter(StudentDB.grade == grade, StudentDB.section == section)
-            .order_by(StudentDB.admission_no.asc(), StudentDB.id.asc())
-            .all()
-        )
+        st_q = db.query(StudentDB).filter(StudentDB.grade == grade, StudentDB.section == section)
+        if school_id:
+            st_q = st_q.filter(StudentDB.school_id == school_id)
+        students = st_q.order_by(StudentDB.admission_no.asc(), StudentDB.id.asc()).all()
 
-        all_rows = load_uploaded_marks()
+        all_rows = load_uploaded_marks(school_id)
         exam_rows = [r for r in all_rows if (r.get("exam_name") or "").strip() == (exam_name or "").strip()]
 
         if not exam_rows:

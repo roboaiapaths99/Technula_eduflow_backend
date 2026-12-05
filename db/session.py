@@ -32,15 +32,19 @@ if "postgresql" in database_url:
             logger.info("Connected to PostgreSQL successfully.")
         engine = test_engine
     except Exception as e:
-        logger.warning(
-            f"PostgreSQL at {database_url} unavailable ({e}). "
-            f"Falling back to local SQLite 'sqlite:///{SQLITE_PATH}' for seamless development."
-        )
-        engine = create_engine(
-            f"sqlite:///{SQLITE_PATH}",
-            poolclass=NullPool,
-            connect_args={"check_same_thread": False, "timeout": 30},
-        )
+        if os.getenv("ALLOW_SQLITE_FALLBACK", "").lower() == "true":
+            logger.warning(
+                f"PostgreSQL at {database_url} unavailable ({e}). "
+                f"Falling back to local SQLite 'sqlite:///{SQLITE_PATH}' because ALLOW_SQLITE_FALLBACK=true."
+            )
+            engine = create_engine(
+                f"sqlite:///{SQLITE_PATH}",
+                poolclass=NullPool,
+                connect_args={"check_same_thread": False, "timeout": 30},
+            )
+        else:
+            logger.error(f"PostgreSQL connection failed ({e}). Refusing silent SQLite fallback in production.")
+            raise RuntimeError(f"PostgreSQL connection failed: {e}") from e
 else:
     engine = create_engine(
         database_url,

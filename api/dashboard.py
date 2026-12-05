@@ -15,7 +15,11 @@ router = APIRouter()
 
 
 def _enforce_student_access(user, student, db: Session):
-    role = (getattr(user, "role", "") or "").lower()
+    role = (getattr(user, "role", "") or "").strip().lower()
+    if role == "superadmin":
+        return
+    if not getattr(user, "school_id", None) or str(user.school_id) != str(getattr(student, "school_id", "")):
+        raise HTTPException(status_code=403, detail="Access denied: cross-tenant student")
     if role == "admin":
         return
 
@@ -52,7 +56,7 @@ def _enforce_student_access(user, student, db: Session):
 @router.get("/{student_id}", summary="Get dashboard data for a student (alias)")
 @router.get("/{student_id}/dashboard-data", summary="Get dashboard data for a student")
 def get_dashboard_data(
-    student_id: int,
+    student_id: str,
     user=Depends(require_role(["Parent", "Teacher", "Admin"])),
     db: Session = Depends(get_db),
 ):
@@ -70,7 +74,7 @@ def get_dashboard_data(
 # ──────────────────────────────────────────
 @router.get("/parent/{student_id}", summary="Get parent dashboard (student + class insights)")
 def get_parent_dashboard(
-    student_id: int,
+    student_id: str,
     exam_name: str = Query("Final"),
     user=Depends(require_role(["Parent", "Teacher", "Admin"])),
     db: Session = Depends(get_db),

@@ -344,7 +344,8 @@ def run_migrations():
             ]:
                 col_name = col_def.split()[0]
                 try:
-                    existing_cols = [r[1] for r in conn.execute(text(f"PRAGMA table_info({tbl})")).fetchall()]
+                    from sqlalchemy import inspect as sa_inspect
+                    existing_cols = {c["name"] for c in sa_inspect(conn).get_columns(tbl)}
                     if col_name not in existing_cols:
                         conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_def}"))
                 except Exception:

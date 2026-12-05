@@ -77,13 +77,26 @@ async def upload_file(
 
 
 @router.get("/asset/{asset_key:path}")
-def get_uploaded_asset(asset_key: str):
-    """Serve uploaded R2/S3 or local assets reliably through the backend."""
+def get_uploaded_asset(
+    asset_key: str,
+    user: UserDB = Depends(get_current_user),
+):
+    """Serve uploaded R2/S3 or local assets to authenticated users within their school."""
+    parts = [p for p in (asset_key or "").lstrip("/").split("/") if p]
+    if len(parts) >= 2 and parts[0] in {"uploads", "school_assets"}:
+        key_scope = parts[1]
+        if (
+            key_scope != "global"
+            and (user.role or "").strip().lower() != "superadmin"
+            and str(user.school_id or "") != key_scope
+        ):
+            raise HTTPException(status_code=403, detail="Access denied for this school's asset")
+
     data, content_type = fetch_asset_bytes(asset_key)
     if data is None:
         raise HTTPException(status_code=404, detail="Asset not found")
     return Response(
         content=data,
         media_type=content_type or "application/octet-stream",
-        headers={"Cache-Control": "public, max-age=86400"},
+        headers={"Cache-Control": "private, max-age=3600"},
     )

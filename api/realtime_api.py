@@ -12,10 +12,10 @@ from fastapi.responses import StreamingResponse
 from jose import jwt, JWTError
 
 from core.config import settings
-from db.session import get_db
+from db.session import get_db, SessionLocal
 from models.user_db import UserDB
 from services.websocket_manager import manager
-from auth.dependencies import get_current_user
+from auth.dependencies import get_current_user, require_role, require_school_match
 
 logger = logging.getLogger("realtime_api")
 
@@ -74,6 +74,23 @@ async def websocket_endpoint(
                 elif msg_type == "subscribe_chat":
                     conv_id = msg.get("conversation_id")
                     if conv_id:
+                        parts = str(conv_id).split("_")
+                        authorized = len(parts) == 2 and user_id in parts
+                        if authorized:
+                            other_id = parts[1] if parts[0] == user_id else parts[0]
+                            db = SessionLocal()
+                            try:
+                                other_user = db.query(UserDB).filter(UserDB.id == other_id).first()
+                                if not other_user or (school_id and str(other_user.school_id) != school_id):
+                                    authorized = False
+                            finally:
+                                db.close()
+                        if not authorized:
+                            await websocket.send_text(json.dumps({
+                                "type": "error",
+                                "detail": "Forbidden: not a participant in this conversation"
+                            }))
+                            continue
                         await manager.subscribe_conversation(websocket, conv_id)
                         await websocket.send_text(json.dumps({
                             "type": "subscribed",
@@ -109,6 +126,8 @@ async def sse_dashboard_kpis(
     Pushes periodic KPI heartbeat pulses to connected browsers.
     """
     target_school = str(school_id or user.school_id or "")
+    if target_school:
+        require_school_match(user, target_school)
 
     async def event_generator():
         try:
@@ -142,9 +161,16 @@ async def trigger_realtime_pulse(
     target_school_id: Optional[str] = None,
     target_user_id: Optional[str] = None,
     data: Optional[dict] = None,
-    user=Depends(get_current_user),
+    user=Depends(require_role(["Admin", "Teacher"])),
+    db=Depends(get_db),
 ):
-    """Admin endpoint to broadcast an instant real-time event to school or user."""
+    """Admin/Teacher endpoint to broadcast an instant real-time event to school or user."""
+    if target_school_id:
+        require_school_match(user, target_school_id)
+    if target_user_id and (user.role or "").strip().lower() != "superadmin":
+        target_user = db.query(UserDB).filter(UserDB.id == target_user_id).first()
+        if not target_user or str(target_user.school_id) != str(user.school_id):
+            raise HTTPException(status_code=403, detail="Cannot dispatch pulse to user outside your school")
     payload = {
         "type": event_type,
         "sender": str(user.id),

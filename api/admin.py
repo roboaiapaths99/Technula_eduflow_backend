@@ -1073,13 +1073,25 @@ async def admin_upload_students_csv(
                 parsed_dob = None
 
         father_name = (row.get(col_map.get("father_name", "")) or "").strip() or None
-        father_phone = (row.get(col_map.get("father_phone", "")) or "").strip() or None
+        father_phone = (
+            (row.get(col_map.get("father_phone", "")) or "").strip()
+            or (row.get(col_map.get("parent_phone", "")) or "").strip()
+            or None
+        )
         mother_name = (row.get(col_map.get("mother_name", "")) or "").strip() or None
         mother_phone = (row.get(col_map.get("mother_phone", "")) or "").strip() or None
         blood_group = (row.get(col_map.get("blood_group", "")) or "").strip() or None
         address = (row.get(col_map.get("address", "")) or "").strip() or None
         emergency_contact_name = (row.get(col_map.get("emergency_contact_name", "")) or "").strip() or None
         emergency_contact_phone = (row.get(col_map.get("emergency_contact_phone", "")) or "").strip() or None
+
+        try:
+            father_phone = validate_phone(father_phone, required=False, field_name="Father Phone")
+            mother_phone = validate_phone(mother_phone, required=False, field_name="Mother Phone")
+            emergency_contact_phone = validate_phone(emergency_contact_phone, required=False, field_name="Emergency Contact Phone")
+        except HTTPException as exc:
+            errors.append(f"Row {idx}: {exc.detail}")
+            continue
 
         st = StudentDB(
             school_id=user.school_id,
@@ -1130,13 +1142,16 @@ async def admin_upload_students_csv(
                 )
 
         created_students.append({
-            "id": str(st.id),
-            "name": st.name,
-            "admission_no": st.admission_no,
-            "grade": st.grade,
-            "section": st.section,
-            "parent_link_code": link_code_obj.code,
-        })
+    "id": str(st.id),
+    "name": st.name,
+    "admission_no": st.admission_no,
+    "grade": st.grade,
+    "section": st.section,
+    "father_phone": st.father_phone,
+    "mother_phone": st.mother_phone,
+    "parent_phone": st.father_phone or st.mother_phone,
+    "parent_link_code": link_code_obj.code,
+})
 
     db.commit()
 
@@ -1260,6 +1275,7 @@ def admin_bulk_validate_students(
 
     for idx, row in enumerate(rows):
         row_num = idx + 1
+        row = {str(k).lstrip("\ufeff").strip().lower(): v for k, v in (row or {}).items()}
         name = str(row.get("name") or "").strip()
         admission_no = str(row.get("admission_no") or "").strip()
         grade = str(row.get("grade") or "").strip()
@@ -1281,11 +1297,27 @@ def admin_bulk_validate_students(
             else:
                 seen_in_batch.add(admission_no)
 
-        parent_phone = str(row.get("parent_phone") or row.get("father_phone") or "").strip()
-        if parent_phone:
-            clean_digits = "".join(filter(str.isdigit, parent_phone))
-            if len(clean_digits) < 10:
-                row_errors.append(f"Invalid parent phone '{parent_phone}' (minimum 10 digits required)")
+        raw_father_phone = str(row.get("father_phone") or "").strip() or str(row.get("parent_phone") or "").strip()
+        raw_mother_phone = str(row.get("mother_phone") or "").strip()
+        raw_emergency_phone = str(row.get("emergency_contact_phone") or "").strip()
+        phones = {}
+        for field, label, raw_phone in (
+            ("father_phone", "Father Phone", raw_father_phone),
+            ("mother_phone", "Mother Phone", raw_mother_phone),
+            ("emergency_contact_phone", "Emergency Contact Phone", raw_emergency_phone),
+        ):
+            try:
+                phones[field] = validate_phone(raw_phone, required=False, field_name=label)
+            except HTTPException as exc:
+                row_errors.append(str(exc.detail))
+
+        dob_raw = str(row.get("dob") or "").strip()
+        parsed_dob = None
+        if dob_raw:
+            try:
+                parsed_dob = date.fromisoformat(dob_raw.split("T")[0])
+            except ValueError:
+                row_errors.append("Date of birth must use YYYY-MM-DD format")
 
         if row_errors:
             errors.append({
@@ -1303,10 +1335,14 @@ def admin_bulk_validate_students(
                 "roll_no": str(row.get("roll_no") or "").strip() or None,
                 "gender": str(row.get("gender") or "Male").capitalize(),
                 "father_name": str(row.get("father_name") or "").strip() or None,
-                "father_phone": parent_phone or None,
+                "father_phone": phones.get("father_phone"),
                 "mother_name": str(row.get("mother_name") or "").strip() or None,
+                "mother_phone": phones.get("mother_phone"),
+                "dob": parsed_dob.isoformat() if parsed_dob else None,
                 "blood_group": str(row.get("blood_group") or "").strip() or None,
                 "address": str(row.get("address") or "").strip() or None,
+                "emergency_contact_name": str(row.get("emergency_contact_name") or "").strip() or None,
+                "emergency_contact_phone": phones.get("emergency_contact_phone"),
             })
 
     return {
@@ -1332,6 +1368,15 @@ def admin_bulk_commit_students(
     if not valid_rows:
         raise HTTPException(status_code=400, detail="No valid rows provided for commit")
 
+    # Revalidate the submitted rows rather than trusting the browser's preview.
+    validation = admin_bulk_validate_students({"rows": valid_rows}, user=user, db=db)
+    if validation["error_count"]:
+        raise HTTPException(status_code=400, detail={
+            "message": "Student import validation failed",
+            "errors": validation["errors"],
+        })
+    valid_rows = validation["valid_rows"]
+
     inserted_count = 0
     parents_created = 0
 
@@ -1345,11 +1390,15 @@ def admin_bulk_commit_students(
                 section=r["section"],
                 roll_no=r.get("roll_no"),
                 gender=r.get("gender", "Male"),
+                dob=date.fromisoformat(r["dob"]) if r.get("dob") else None,
                 father_name=r.get("father_name"),
                 father_phone=r.get("father_phone"),
                 mother_name=r.get("mother_name"),
+                mother_phone=r.get("mother_phone"),
                 blood_group=r.get("blood_group"),
                 address=r.get("address"),
+                emergency_contact_name=r.get("emergency_contact_name"),
+                emergency_contact_phone=r.get("emergency_contact_phone"),
                 is_active=True,
             )
             db.add(st)
@@ -1357,8 +1406,8 @@ def admin_bulk_commit_students(
             inserted_count += 1
 
             # Auto-provision parent account(s)
-            p_phone = r.get("father_phone")
-            m_phone = r.get("mother_phone")
+            p_phone = st.father_phone
+            m_phone = st.mother_phone
             clean_f = "".join(filter(str.isdigit, str(p_phone or "")))
             clean_m = "".join(filter(str.isdigit, str(m_phone or "")))
 

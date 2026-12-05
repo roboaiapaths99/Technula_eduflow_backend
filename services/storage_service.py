@@ -119,9 +119,10 @@ def upload_bytes(
 
 def fetch_asset_bytes(asset_key: str) -> tuple[Optional[bytes], Optional[str]]:
     """Retrieve asset bytes and content-type from R2/S3 or local static storage."""
-    clean_key = (asset_key or "").lstrip("/").replace("..", "")
-    if not clean_key:
+    raw_key = (asset_key or "").lstrip("/")
+    if not raw_key or ".." in raw_key.split("/") or "\\" in raw_key:
         return None, None
+    clean_key = raw_key
 
     if is_s3_configured() and settings.effective_s3_bucket:
         try:
@@ -132,8 +133,9 @@ def fetch_asset_bytes(asset_key: str) -> tuple[Optional[bytes], Optional[str]]:
         except Exception as e:
             logger.warning(f"[Storage] R2/S3 fetch failed for {clean_key}: {e}")
 
-    local_path = (LOCAL_STATIC_DIR / clean_key).resolve()
-    if str(local_path).startswith(str(LOCAL_STATIC_DIR.resolve())) and local_path.is_file():
+    base_dir = LOCAL_STATIC_DIR.resolve()
+    local_path = (base_dir / clean_key).resolve()
+    if local_path.is_relative_to(base_dir) and local_path.is_file():
         import mimetypes
         mime, _ = mimetypes.guess_type(str(local_path))
         return local_path.read_bytes(), mime

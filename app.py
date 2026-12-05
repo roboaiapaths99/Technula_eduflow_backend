@@ -2,7 +2,7 @@ from contextlib import asynccontextmanager
 import asyncio
 from pathlib import Path
 import logging
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
@@ -18,6 +18,7 @@ from services.birthday_scheduler import start_birthday_scheduler_loop
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings.validate_production_secrets()
     # Launch automated birthday wishes engine in background task
     birthday_task = asyncio.create_task(start_birthday_scheduler_loop())
     yield
@@ -25,15 +26,6 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title=settings.PROJECT_NAME, lifespan=lifespan)
-
-# CORS middleware — support desktop, local network IPs, and mobile devices
-app.add_middleware(
-    CORSMiddleware,
-    allow_origin_regex=r"^https?://.*",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # Correlation ID tracing middleware
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -61,6 +53,25 @@ app.add_middleware(RateLimitMiddleware)
 
 # Tenant isolation middleware — extracts school_id from JWT on every request
 app.add_middleware(TenantMiddleware)
+
+# CORS middleware added last (outermost) so error/429 responses also receive CORS headers
+_cors_origins = [o.strip() for o in (settings.CORS_ORIGINS or []) if o and o.strip() and o.strip() != "*"]
+if settings.is_dev and not _cors_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1|192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+)(:\d+)?$",
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_cors_origins or [settings.FRONTEND_URL],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 @app.exception_handler(Exception)
@@ -95,13 +106,17 @@ app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 def health_check():
     """Enhanced health check with real database connectivity validation."""
     db_status = "ok"
+    db = None
     try:
         from db.session import SessionLocal
         from sqlalchemy import text
         db = SessionLocal()
         db.execute(text("SELECT 1"))
-        db.close()
     except Exception as e:
+        db_status = f"error: {e}"
+    finally:
+        if db is not None:
+            db.close()
         db_status = f"unhealthy: {e}"
 
     return {
@@ -185,16 +200,21 @@ def public_privacy_policy():
 
 
 
+from auth.dependencies import require_super_admin
+
+
 @app.post("/api/system/seed-credentials", tags=["System"])
-def api_seed_credentials():
-    """Seeds real parent, student, marks, attendance, and fee database records for testing and review."""
+def api_seed_credentials(user=Depends(require_super_admin())):
+    """Seeds real parent, student, marks, attendance, and fee database records for testing and review (dev-only)."""
+    if not settings.is_dev:
+        raise HTTPException(status_code=403, detail="Credential seeding is disabled in production.")
     from scripts.seed_credentials import seed_credentials
     try:
         seed_credentials()
         return {"success": True, "message": "Database seeded successfully with verified credentials and records."}
     except Exception as e:
         logger.error(f"Error seeding credentials: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        raise HTTPException(status_code=500, detail="Failed to seed credentials")
 
 
 if __name__ == "__main__":

@@ -125,10 +125,6 @@ def require_role(roles: List[str]):
         if user_role in normalized_roles:
             return user
 
-        # Admins can access teacher / staff / parent endpoints within their school
-        if user_role in admin_group:
-            return user
-
         raise HTTPException(status_code=403, detail="Forbidden")
     return _guard
 
@@ -148,7 +144,7 @@ def get_tenant_school_id(user: UserDB = Depends(get_current_user)) -> str:
     Non-SuperAdmin users MUST have a school_id.
     SuperAdmin gets None (they can access all schools).
     """
-    if (user.role or "").strip() == "SuperAdmin":
+    if (user.role or "").strip().lower() == "superadmin":
         return None  # SuperAdmin is cross-tenant
     if not user.school_id:
         raise HTTPException(
@@ -164,7 +160,7 @@ def require_school_match(user: UserDB, resource_school_id: str):
     Call this in any endpoint that receives a school_id from path/query params.
     SuperAdmin bypasses this check.
     """
-    if (user.role or "").strip() == "SuperAdmin":
+    if (user.role or "").strip().lower() == "superadmin":
         return  # SuperAdmin can access any school
 
     if not user.school_id:

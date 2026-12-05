@@ -44,6 +44,5 @@ def decrypt_credential(cipher_text: Optional[str]) -> Optional[str]:
         fernet = _get_fernet()
         decrypted_bytes = fernet.decrypt(cipher_text.strip().encode("utf-8"))
         return decrypted_bytes.decode("utf-8")
-    except Exception:
-        # If text was stored in plaintext before encryption was enabled, fallback safely
-        return cipher_text
+    except Exception as exc:
+        raise ValueError("Failed to decrypt stored credential") from exc

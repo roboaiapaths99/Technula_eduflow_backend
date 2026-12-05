@@ -12,10 +12,12 @@ from __future__ import annotations
 import os
 import uuid
 import hashlib
+import hmac
+from html import escape as html_escape
 from datetime import date, datetime, timezone
 from typing import Optional, List, Dict, Any
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form, Response
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import desc
@@ -26,13 +28,14 @@ from models.school import SchoolDB
 from models.user_db import UserDB
 from models.certificate_db import SchoolAssetDB, CertificateRequestDB
 from models.parent_student_db import ParentStudentDB
-from auth.dependencies import get_current_user, require_role
+from auth.dependencies import get_current_user, get_current_user_optional, require_role, require_school_match
+from core.config import settings
 
 router = APIRouter(prefix="/certificates", tags=["Certificates & TC Management"])
 
 
 def _get_effective_school_id(user: UserDB, school_id_override: Optional[str] = None) -> str:
-    if (user.role or "").strip() == "SuperAdmin" and school_id_override:
+    if (user.role or "").strip().lower() == "superadmin" and school_id_override:
         return school_id_override
     if not user.school_id:
         raise HTTPException(status_code=403, detail="User is not assigned to any school")
@@ -101,14 +104,32 @@ async def upload_school_asset(
     db: Session = Depends(get_db)
 ):
     target_school_id = _get_effective_school_id(current_user, school_id)
+    normalized_type = (asset_type or "").strip().upper()
+    if normalized_type not in {"STAMP", "SIGNATURE", "LETTERHEAD"}:
+        raise HTTPException(status_code=400, detail="Invalid asset_type. Allowed: STAMP, SIGNATURE, LETTERHEAD")
+
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in {".png", ".jpg", ".jpeg", ".webp"}:
+        raise HTTPException(status_code=400, detail="Only .png, .jpg, .jpeg, or .webp image files are allowed")
+
+    content = await file.read()
+    if not content or len(content) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File must be non-empty and under 5MB")
+
+    is_valid_magic = (
+        content.startswith(b"\x89PNG\r\n\x1a\n")
+        or content.startswith(b"\xff\xd8\xff")
+        or (content.startswith(b"RIFF") and content[8:12] == b"WEBP")
+    )
+    if not is_valid_magic:
+        raise HTTPException(status_code=400, detail="Invalid image file content")
+
     upload_dir = os.path.join(os.getcwd(), "static", "school_assets")
     os.makedirs(upload_dir, exist_ok=True)
 
-    ext = os.path.splitext(file.filename)[1] or ".png"
-    safe_name = f"{target_school_id}_{asset_type.lower()}{ext}"
+    safe_name = f"{target_school_id}_{normalized_type.lower()}{ext}"
     dest_path = os.path.join(upload_dir, safe_name)
 
-    content = await file.read()
     with open(dest_path, "wb") as f:
         f.write(content)
 
@@ -340,12 +361,59 @@ def get_student_certificates(
     ]
 
 
+def _verify_cert_sig(school_id: str, cert_number: str, sig: str) -> bool:
+    expected = hmac.new(
+        settings.JWT_SECRET_KEY.encode(),
+        f"cert:{school_id}:{cert_number}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:24]
+    return hmac.compare_digest(sig, expected)
+
+
+def _authorize_cert_access(
+    db: Session,
+    req: CertificateRequestDB,
+    user: Optional[UserDB],
+    sig: Optional[str],
+    school_id: Optional[str],
+):
+    if school_id and str(req.school_id) != str(school_id):
+        raise HTTPException(status_code=404, detail="Official certificate not found or not yet approved")
+    if user is not None:
+        require_school_match(user, str(req.school_id))
+        if (user.role or "").strip().lower() == "parent":
+            linked = db.query(ParentStudentDB).filter(
+                ParentStudentDB.parent_user_id == user.id,
+                ParentStudentDB.student_id == req.student_id,
+                ParentStudentDB.is_verified == True,
+            ).first()
+            if not linked:
+                raise HTTPException(status_code=403, detail="Access denied for this certificate")
+        return
+    if sig and _verify_cert_sig(str(req.school_id), req.certificate_number, sig):
+        return
+    raise HTTPException(status_code=401, detail="Authentication or valid verification signature required")
+
+
 # ── Print-Ready Official Certificate HTML ─────────────────────
 @router.get("/view/{cert_number}/html", response_class=HTMLResponse)
-def view_certificate_html(cert_number: str, db: Session = Depends(get_db)):
-    req = db.query(CertificateRequestDB).filter(CertificateRequestDB.certificate_number == cert_number).first()
+def view_certificate_html(
+    cert_number: str,
+    sig: Optional[str] = Query(None),
+    school_id: Optional[str] = Query(None),
+    user: Optional[UserDB] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    q = db.query(CertificateRequestDB).filter(CertificateRequestDB.certificate_number == cert_number)
+    if user and (user.role or "").strip().lower() != "superadmin" and user.school_id:
+        q = q.filter(CertificateRequestDB.school_id == user.school_id)
+    elif school_id:
+        q = q.filter(CertificateRequestDB.school_id == school_id)
+    req = q.first()
     if not req or req.status != "APPROVED":
         raise HTTPException(status_code=404, detail="Official certificate not found or not yet approved")
+
+    _authorize_cert_access(db, req, user, sig, school_id)
 
     student = db.query(StudentDB).filter(StudentDB.id == req.student_id).first()
     school = db.query(SchoolDB).filter(SchoolDB.id == req.school_id).first()
@@ -357,14 +425,28 @@ def view_certificate_html(cert_number: str, db: Session = Depends(get_db)):
         "CHARACTER": "CONDUCT & CHARACTER CERTIFICATE",
         "FEE_CLEARANCE": "NO DUES & CLEARANCE CERTIFICATE"
     }
-    cert_title = title_map.get(req.certificate_type, "OFFICIAL INSTITUTION CERTIFICATE")
-    issue_date = req.approved_at.strftime("%B %d, %Y") if req.approved_at else date.today().strftime("%B %d, %Y")
+    cert_title = html_escape(title_map.get(req.certificate_type, "OFFICIAL INSTITUTION CERTIFICATE"))
+    issue_date = html_escape(req.approved_at.strftime("%B %d, %Y") if req.approved_at else date.today().strftime("%B %d, %Y"))
+    s_name = html_escape(student.name if student else "Scholar")
+    s_father = html_escape(student.father_name if (student and student.father_name) else "Guardian")
+    s_adm = html_escape(student.admission_no if student else "N/A")
+    s_grade = html_escape(student.grade if student else "")
+    s_section = html_escape(student.section if student else "")
+    sch_name = html_escape(school.name if school else "Academic Institution")
+    sch_addr = html_escape(school.address if school else "")
+    aff_code = html_escape(asset.affiliation_code if asset else "2730198")
+    safe_cert_no = html_escape(cert_number)
+    safe_purpose = html_escape(req.purpose_reason or "")
+    safe_principal = html_escape(asset.principal_name if asset else "Dr. Alok Verma")
+    safe_desig = html_escape(asset.principal_designation if asset else "Principal")
+    safe_stamp = html_escape(asset.stamp_image_url) if (asset and asset.stamp_image_url) else ""
+    safe_sign = html_escape(asset.signature_image_url) if (asset and asset.signature_image_url) else ""
 
-    html = f"""<!DOCTYPE html>
+    html_doc = f"""<!DOCTYPE html>
 <html>
 <head>
 <meta charset="utf-8">
-<title>{cert_title} — {student.name if student else 'Scholar'}</title>
+<title>{cert_title} — {s_name}</title>
 <style>
   body {{ font-family: 'Times New Roman', serif; background: #f8fafc; margin: 0; padding: 30px; }}
   .cert-paper {{
@@ -411,32 +493,32 @@ def view_certificate_html(cert_number: str, db: Session = Depends(get_db)):
 
   <div class="cert-paper">
     <div class="cert-header">
-      <h1 class="school-title">{school.name if school else 'Academic Institution'}</h1>
-      <p class="school-sub">{school.address if school else ''} • CBSE Affiliation No: {asset.affiliation_code if asset else '2730198'}</p>
+      <h1 class="school-title">{sch_name}</h1>
+      <p class="school-sub">{sch_addr} • CBSE Affiliation No: {aff_code}</p>
       <div class="cert-tag">{cert_title}</div>
     </div>
 
     <div class="cert-no-row">
-      <span>Certificate No: <strong>{cert_number}</strong></span>
+      <span>Certificate No: <strong>{safe_cert_no}</strong></span>
       <span>Date of Issue: <strong>{issue_date}</strong></span>
     </div>
 
     <div class="cert-body">
-      This is to officially certify that <span class="highlight">{student.name if student else 'Scholar'}</span>, 
-      Son/Daughter of <span class="highlight">{student.father_name if (student and student.father_name) else 'Guardian'}</span>, 
-      holding Admission Number <span class="highlight">{student.admission_no if student else 'N/A'}</span>, 
-      is/was a bonafide scholar of this institution in Class <span class="highlight">{student.grade if student else ''} - Section {student.section if student else ''}</span>
+      This is to officially certify that <span class="highlight">{s_name}</span>, 
+      Son/Daughter of <span class="highlight">{s_father}</span>, 
+      holding Admission Number <span class="highlight">{s_adm}</span>, 
+      is/was a bonafide scholar of this institution in Class <span class="highlight">{s_grade} - Section {s_section}</span>
       for the Academic Session <span class="highlight">2025-2026</span>.
       <br><br>
       According to the institution's official records, the scholar bears a <span class="highlight">Good</span> moral character 
       and has fulfilled all required academic sessions. All school dues up to the date of issue have been <span class="highlight">Fully Cleared</span>.
       <br><br>
-      Reason stated for certificate: <em>"{req.purpose_reason}"</em>. The school management and faculty wish the scholar continued excellence and success in all future pursuits.
+      Reason stated for certificate: <em>"{safe_purpose}"</em>. The school management and faculty wish the scholar continued excellence and success in all future pursuits.
     </div>
 
     <div class="footer-row">
       <div class="stamp-box">
-        {f'<img src="{asset.stamp_image_url}" style="max-width: 90px; max-height: 90px;" />' if (asset and asset.stamp_image_url) else '<div class="stamp-placeholder">Official<br>School Seal<br>Verified</div>'}
+        {f'<img src="{safe_stamp}" style="max-width: 90px; max-height: 90px;" />' if safe_stamp else '<div class="stamp-placeholder">Official<br>School Seal<br>Verified</div>'}
         <div style="font-size: 11px; color: #64748b; margin-top: 4px;">Institutional Seal</div>
       </div>
 
@@ -449,25 +531,37 @@ def view_certificate_html(cert_number: str, db: Session = Depends(get_db)):
       </div>
 
       <div class="sign-box">
-        {f'<img src="{asset.signature_image_url}" style="max-height: 45px; margin-bottom: -15px;" />' if (asset and asset.signature_image_url) else ''}
+        {f'<img src="{safe_sign}" style="max-height: 45px; margin-bottom: -15px;" />' if safe_sign else ''}
         <div class="sign-line">
-          {asset.principal_name if asset else 'Dr. Alok Verma'}<br>
-          <span style="font-size: 11px; font-weight: normal; color: #64748b;">{asset.principal_designation if asset else 'Principal'}</span>
+          {safe_principal}<br>
+          <span style="font-size: 11px; font-weight: normal; color: #64748b;">{safe_desig}</span>
         </div>
       </div>
     </div>
   </div>
 </body>
 </html>"""
-    return HTMLResponse(content=html)
+    return HTMLResponse(content=html_doc)
 
 
 # ── Public QR Verification Endpoint ───────────────────────────
 @router.get("/verify/{cert_number}")
-def verify_certificate_public(cert_number: str, db: Session = Depends(get_db)):
-    req = db.query(CertificateRequestDB).filter(CertificateRequestDB.certificate_number == cert_number).first()
+def verify_certificate_public(
+    cert_number: str,
+    sig: Optional[str] = Query(None),
+    school_id: Optional[str] = Query(None),
+    user: Optional[UserDB] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
+    q = db.query(CertificateRequestDB).filter(CertificateRequestDB.certificate_number == cert_number)
+    if user and (user.role or "").strip().lower() != "superadmin" and user.school_id:
+        q = q.filter(CertificateRequestDB.school_id == user.school_id)
+    elif school_id:
+        q = q.filter(CertificateRequestDB.school_id == school_id)
+    req = q.first()
     if not req or req.status != "APPROVED":
         raise HTTPException(status_code=404, detail="Certificate not found or invalid certificate number")
+    _authorize_cert_access(db, req, user, sig, school_id)
 
     student = db.query(StudentDB).filter(StudentDB.id == req.student_id).first()
     school = db.query(SchoolDB).filter(SchoolDB.id == req.school_id).first()
