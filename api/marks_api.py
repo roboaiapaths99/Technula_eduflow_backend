@@ -1041,14 +1041,30 @@ def get_feedback(
     db: Session = Depends(get_db),
 ):
     """Retrieve saved feedback for a student and exam."""
-    # Verify student belongs to user's school
-    if user.role != "SuperAdmin":
+    # Verify student belongs to user's school & parent ownership
+    role_lower = (user.role or "").strip().lower()
+    if role_lower != "superadmin":
         student_check = db.query(StudentDB).filter(
             StudentDB.id == student_id,
             StudentDB.school_id == user.school_id,
         ).first()
         if not student_check:
             raise HTTPException(status_code=404, detail="Student not found")
+        if role_lower in {"parent", "student"}:
+            from models.parent_student_db import ParentStudentDB
+            from models.exam import Exam
+            if role_lower == "parent":
+                linked = db.query(ParentStudentDB).filter(
+                    ParentStudentDB.parent_user_id == user.id,
+                    ParentStudentDB.student_id == student_id,
+                    ParentStudentDB.is_verified == True,
+                    ParentStudentDB.status == "approved",
+                ).first()
+                if not linked:
+                    raise HTTPException(status_code=403, detail="Access denied for this student")
+            ex = db.query(Exam).filter(Exam.id == exam_id, Exam.school_id == user.school_id).first()
+            if ex and not bool(ex.is_published):
+                raise HTTPException(status_code=403, detail="Exam results are not yet published")
 
     rec = db.query(TeacherFeedback).filter(
         TeacherFeedback.student_id == student_id,

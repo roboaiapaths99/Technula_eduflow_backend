@@ -18,16 +18,23 @@ database_url = settings.DATABASE_URL
 # Check if PostgreSQL is specified
 if "postgresql" in database_url:
     norm_url = database_url.replace("postgresql://", "postgresql+psycopg2://", 1) if database_url.startswith("postgresql://") else database_url
+    is_local_pg = any(h in norm_url for h in ("localhost", "127.0.0.1", "@postgres:", "@db:"))
+    connect_args = {"connect_timeout": 10}
+    if not is_local_pg and "sslmode=" not in norm_url:
+        connect_args["sslmode"] = "require"
+
+    is_tx_pooler = ":6543" in norm_url or "pgbouncer=true" in norm_url.lower()
+    engine_kwargs = {
+        "pool_pre_ping": True,
+        "connect_args": connect_args,
+    }
+    if is_tx_pooler:
+        engine_kwargs["poolclass"] = NullPool
+    else:
+        engine_kwargs.update({"pool_size": 5, "max_overflow": 10, "pool_timeout": 30})
+
     try:
-        # Test connection briefly
-        test_engine = create_engine(
-            norm_url,
-            pool_size=25,
-            max_overflow=35,
-            pool_timeout=30,
-            pool_pre_ping=True,
-            connect_args={"connect_timeout": 3}
-        )
+        test_engine = create_engine(norm_url, **engine_kwargs)
         with test_engine.connect() as conn:
             logger.info("Connected to PostgreSQL successfully.")
         engine = test_engine

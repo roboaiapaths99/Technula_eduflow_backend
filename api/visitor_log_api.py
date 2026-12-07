@@ -32,10 +32,31 @@ def log_visitor_entry(
     id_proof_type = payload.get("id_proof_type")
     id_proof_number = payload.get("id_proof_number")
     visitor_photo_url = payload.get("visitor_photo_url")
-    student_id = payload.get("student_id")
-    gate_pass_id = payload.get("gate_pass_id")
+    student_id = (payload.get("student_id") or "").strip() or None
+    gate_pass_id = (payload.get("gate_pass_id") or "").strip() or None
     gate_name = payload.get("gate_name", "Main Gate")
     notes = payload.get("notes")
+
+    if student_id:
+        import uuid as _uuid
+        try:
+            _uuid.UUID(str(student_id))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid student_id format")
+        st = db.query(StudentDB).filter(StudentDB.id == student_id, StudentDB.school_id == user.school_id).first()
+        if not st:
+            raise HTTPException(status_code=404, detail="Student not found in your school")
+
+    if gate_pass_id:
+        import uuid as _uuid
+        try:
+            _uuid.UUID(str(gate_pass_id))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid gate_pass_id format")
+        from models.gate_pass_db import GatePassDB
+        gp = db.query(GatePassDB).filter(GatePassDB.id == gate_pass_id, GatePassDB.school_id == user.school_id).first()
+        if not gp:
+            raise HTTPException(status_code=404, detail="Gate pass not found in your school")
 
     # Validated above by validate_full_name and validate_phone
 
@@ -82,6 +103,13 @@ def get_visitor_logs(
 
     if status and status.lower() != "all":
         query = query.filter(VisitorLogDB.status == status.lower())
+
+    if date_filter:
+        try:
+            target_dt = date.fromisoformat(date_filter.strip())
+            query = query.filter(func.date(VisitorLogDB.check_in_time) == target_dt)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="Invalid date_filter format. Expected YYYY-MM-DD.")
 
     if search:
         s = f"%{search.strip()}%"

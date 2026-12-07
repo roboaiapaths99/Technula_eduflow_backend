@@ -189,15 +189,16 @@ def admin_list_users(
         return amap
 
     if page is not None:
-        eff_limit = limit or 20
-        offset = (page - 1) * eff_limit
+        eff_page = max(1, page)
+        eff_limit = max(1, limit or 20)
+        offset = (eff_page - 1) * eff_limit
         rows = q.offset(offset).limit(eff_limit).all()
         amap = _build_assign_map(rows)
         items = [_serialize_user(u, amap) for u in rows]
         return {
             "items": items,
             "total": total,
-            "page": page,
+            "page": eff_page,
             "limit": eff_limit,
             "total_pages": (total + eff_limit - 1) // eff_limit,
         }
@@ -702,8 +703,9 @@ def admin_list_students(
     q = q.order_by(StudentDB.grade.asc(), StudentDB.section.asc(), StudentDB.roll_no.asc())
 
     if page is not None:
-        eff_limit = limit or 25
-        offset = (page - 1) * eff_limit
+        eff_page = max(1, page)
+        eff_limit = max(1, limit or 25)
+        offset = (eff_page - 1) * eff_limit
         rows = q.offset(offset).limit(eff_limit).all()
         items = [
             {

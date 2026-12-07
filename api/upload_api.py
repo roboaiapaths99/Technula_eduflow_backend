@@ -5,12 +5,13 @@ Used by: Leave proof attachments, Chat media, Homework attachments.
 from __future__ import annotations
 import io
 import os
-from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Response
+from typing import Optional
+from fastapi import APIRouter, UploadFile, File, HTTPException, Depends, Query, Response
 
 from PIL import Image
-from auth.dependencies import get_current_user
+from auth.dependencies import get_current_user, get_current_user_optional
 from models.user_db import UserDB
-from services.storage_service import upload_bytes, fetch_asset_bytes
+from services.storage_service import upload_bytes, fetch_asset_bytes, verify_asset_sig
 
 router = APIRouter(prefix="/upload", tags=["File Upload"])
 
@@ -79,18 +80,25 @@ async def upload_file(
 @router.get("/asset/{asset_key:path}")
 def get_uploaded_asset(
     asset_key: str,
-    user: UserDB = Depends(get_current_user),
+    sig: Optional[str] = Query(None),
+    user: Optional[UserDB] = Depends(get_current_user_optional),
 ):
-    """Serve uploaded R2/S3 or local assets to authenticated users within their school."""
-    parts = [p for p in (asset_key or "").lstrip("/").split("/") if p]
-    if len(parts) >= 2 and parts[0] in {"uploads", "school_assets"}:
-        key_scope = parts[1]
-        if (
-            key_scope != "global"
-            and (user.role or "").strip().lower() != "superadmin"
-            and str(user.school_id or "") != key_scope
-        ):
-            raise HTTPException(status_code=403, detail="Access denied for this school's asset")
+    """Serve uploaded R2/S3 or local assets via HMAC signature or authenticated school-scoped user."""
+    if not verify_asset_sig(asset_key, sig):
+        if user is None:
+            raise HTTPException(status_code=401, detail="Authentication or valid signature required")
+        parts = [p for p in (asset_key or "").lstrip("/").split("/") if p]
+        is_super = (user.role or "").strip().lower() == "superadmin"
+        if len(parts) >= 2 and parts[0] in {"uploads", "school_assets"}:
+            key_scope = parts[1]
+            if (
+                key_scope != "global"
+                and not is_super
+                and str(user.school_id or "") != key_scope
+            ):
+                raise HTTPException(status_code=403, detail="Access denied for this school's asset")
+        elif not is_super:
+            raise HTTPException(status_code=403, detail="Access denied for this asset")
 
     data, content_type = fetch_asset_bytes(asset_key)
     if data is None:

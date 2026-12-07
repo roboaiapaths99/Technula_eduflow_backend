@@ -25,8 +25,8 @@ router = APIRouter(prefix="/reports", tags=["Reports"])
 
 @router.get("/attendance-monthly")
 def get_monthly_attendance_report(
-    year: int = Query(default=lambda: datetime.now(timezone.utc).year),
-    month: int = Query(default=lambda: datetime.now(timezone.utc).month, ge=1, le=12),
+    year: Optional[int] = Query(None),
+    month: Optional[int] = Query(None, ge=1, le=12),
     grade: Optional[str] = Query(None),
     section: Optional[str] = Query(None),
     format: str = Query("json", description="json or csv"),
@@ -34,6 +34,11 @@ def get_monthly_attendance_report(
     db: Session = Depends(get_db),
 ):
     """Monthly attendance aggregate and student breakdown."""
+    now_utc = datetime.now(timezone.utc)
+    if year is None:
+        year = now_utc.year
+    if month is None:
+        month = now_utc.month
     school_id = user.school_id
 
     st_query = db.query(StudentDB).filter(StudentDB.school_id == school_id, StudentDB.is_active == True)

@@ -278,13 +278,17 @@ def log_risk_intervention(
         case = RiskCaseDB(
             school_id=target_school_id,
             student_id=student_id,
-            risk_score=75.0,
+            risk_level="HIGH",
+            trigger_rule="MANUAL_INTERVENTION",
+            title=f"Intervention: {intervention_type}",
+            description=notes,
             status="OPEN",
-            notes=notes
+            assigned_to=current_user.id,
         )
         db.add(case)
     else:
-        case.notes = (case.notes or "") + f"\n[{datetime.now().strftime('%Y-%m-%d')}] {intervention_type}: {action_taken}"
+        case.description = (case.description or "") + f"\n[{datetime.now().strftime('%Y-%m-%d')}] {intervention_type}: {action_taken}"
+        case.resolution_notes = action_taken
 
     db.commit()
     return {"status": "ok", "message": "Intervention recorded and student monitor updated."}

@@ -19,6 +19,7 @@ from services.birthday_scheduler import start_birthday_scheduler_loop
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     settings.validate_production_secrets()
+    init_db()
     # Launch automated birthday wishes engine in background task
     birthday_task = asyncio.create_task(start_birthday_scheduler_loop())
     yield
@@ -88,8 +89,16 @@ async def global_exception_handler(request: Request, exc: Exception):
         }
     )
 
-# create tables
-init_db()
+from sqlalchemy.exc import DataError
+
+
+@app.exception_handler(DataError)
+async def sqlalchemy_data_error_handler(request: Request, exc: DataError):
+    return JSONResponse(
+        status_code=400,
+        content={"detail": "Invalid identifier or data format."},
+    )
+
 
 app.include_router(api_router)
 
@@ -113,11 +122,10 @@ def health_check():
         db = SessionLocal()
         db.execute(text("SELECT 1"))
     except Exception as e:
-        db_status = f"error: {e}"
+        db_status = f"unhealthy: {e}"
     finally:
         if db is not None:
             db.close()
-        db_status = f"unhealthy: {e}"
 
     return {
         "status": "ok" if db_status == "ok" else "degraded",

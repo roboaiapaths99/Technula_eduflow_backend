@@ -3,6 +3,7 @@ Audit Log — tracks every sensitive action across all schools for SaaS complian
 Used by SuperAdmin to monitor cross-school activity and by school admins for their own school.
 """
 from sqlalchemy import Column, String, DateTime, Text, JSON
+from sqlalchemy.dialects.postgresql import JSONB
 from db.base import Base, GUID
 import uuid
 from datetime import datetime, timezone
@@ -18,6 +19,6 @@ class AuditLogDB(Base):
     action = Column(String(100), nullable=False, index=True)  # e.g. "student.create", "marks.update", "login.success"
     resource_type = Column(String(50), nullable=True)  # "student", "teacher", "marks", "school"
     resource_id = Column(String(50), nullable=True)
-    details = Column(JSON, nullable=True)  # Changed fields, old/new values
+    details = Column(JSON().with_variant(JSONB(), "postgresql"), nullable=True)  # Changed fields, old/new values
     ip_address = Column(String(45), nullable=True)
     created_at = Column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), nullable=False)

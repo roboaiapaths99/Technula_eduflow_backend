@@ -13,7 +13,7 @@ from models.gallery_db import GalleryAlbumDB, GalleryPhotoDB
 from models.student_db import StudentDB
 from models.parent_student_db import ParentStudentDB
 from models.user_db import UserDB
-from auth.dependencies import get_current_user, require_role
+from auth.dependencies import get_current_user, require_role, require_school_match
 from services.notification_service import dispatch_multi_channel_notification
 
 router = APIRouter(prefix="/gallery", tags=["Photo Gallery"])
@@ -162,8 +162,10 @@ def get_album_detail(
     if not album:
         # Check if the param is actually a school_id requested by client
         target_school_id = album_id if album_id else user.school_id
+        if target_school_id:
+            require_school_match(user, str(target_school_id))
         school_albums = db.query(GalleryAlbumDB).filter(
-            (GalleryAlbumDB.school_id == target_school_id) | (GalleryAlbumDB.school_id == user.school_id)
+            GalleryAlbumDB.school_id == target_school_id
         ).order_by(desc(GalleryAlbumDB.event_date)).all()
         if school_albums or str(album_id) == str(user.school_id):
             return [

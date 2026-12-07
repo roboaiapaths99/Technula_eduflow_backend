@@ -101,7 +101,7 @@ def update_risk_case(
     if not case:
         raise HTTPException(status_code=404, detail="Risk case not found")
 
-    if user.role != "SuperAdmin" and str(case.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(case.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
 
     case.status = req.status

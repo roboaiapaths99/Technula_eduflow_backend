@@ -105,7 +105,7 @@ def get_student_diary(
     db: Session = Depends(get_db),
 ):
     """Fetch chronological diary entries for a student."""
-    if user.role != "SuperAdmin":
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin":
         student = db.query(StudentDB).filter(
             StudentDB.id == student_id,
             StudentDB.school_id == user.school_id,
@@ -205,8 +205,30 @@ def acknowledge_diary_entry(
     if not entry:
         raise HTTPException(status_code=404, detail="Diary entry not found")
 
-    if user.role != "SuperAdmin" and str(entry.school_id) != str(user.school_id):
+    role_lower = (getattr(user, "role", "") or "").strip().lower()
+    if role_lower != "superadmin" and str(entry.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
+    if role_lower == "parent":
+        link = (
+            db.query(ParentStudentDB)
+            .filter(
+                ParentStudentDB.parent_user_id == user.id,
+                ParentStudentDB.student_id == entry.student_id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
+            )
+            .first()
+        )
+        if not link:
+            raise HTTPException(status_code=403, detail="Access denied: You are not linked to this student")
+    elif role_lower == "student":
+        student = db.query(StudentDB).filter(StudentDB.id == entry.student_id).first()
+        is_self = student and (
+            getattr(student, "user_id", None) == user.id
+            or (user.email and getattr(student, "email", None) and user.email.lower() == student.email.lower())
+        )
+        if not is_self:
+            raise HTTPException(status_code=403, detail="Access denied")
 
     entry.acknowledged_by_parent = True
     entry.acknowledged_at = datetime.now(timezone.utc)
@@ -231,8 +253,30 @@ def delete_diary_entry(
     if not entry:
         raise HTTPException(status_code=404, detail="Diary entry not found")
 
-    if user.role != "SuperAdmin" and str(entry.school_id) != str(user.school_id):
+    role_lower = (getattr(user, "role", "") or "").strip().lower()
+    if role_lower != "superadmin" and str(entry.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
+    if role_lower == "parent":
+        link = (
+            db.query(ParentStudentDB)
+            .filter(
+                ParentStudentDB.parent_user_id == user.id,
+                ParentStudentDB.student_id == entry.student_id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
+            )
+            .first()
+        )
+        if not link:
+            raise HTTPException(status_code=403, detail="Access denied: You are not linked to this student")
+    elif role_lower == "student":
+        student = db.query(StudentDB).filter(StudentDB.id == entry.student_id).first()
+        is_self = student and (
+            getattr(student, "user_id", None) == user.id
+            or (user.email and getattr(student, "email", None) and user.email.lower() == student.email.lower())
+        )
+        if not is_self:
+            raise HTTPException(status_code=403, detail="Access denied")
 
     db.delete(entry)
     db.commit()

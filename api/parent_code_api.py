@@ -296,15 +296,15 @@ def revoke_parent_code(
     return {"status": "ok", "message": f"Code {code_obj.code} has been revoked."}
 
 
-# ── Verify code (used during parent registration) ───
+# ── Verify code (used by authenticated parent) ───
 @router.post("/verify")
 def verify_parent_code(
     req: VerifyCodeRequest,
+    user: UserDB = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
     """
-    Public endpoint (used during parent registration).
-    Verifies the parent link code and creates the parent-student link.
+    Verifies a parent link code and creates the parent-student link for the authenticated user.
     """
     code_record = db.query(ParentLinkCodeDB).filter(
         ParentLinkCodeDB.code == req.code.strip().upper(),
@@ -317,6 +317,23 @@ def verify_parent_code(
             "message": "Invalid code. Please contact the school admin for your parent link code.",
         }
 
+    if getattr(code_record, "is_revoked", False):
+        return {
+            "verified": False,
+            "suspicious": True,
+            "message": "This code has been revoked. Contact school admin for a new one.",
+        }
+
+    exp = getattr(code_record, "expires_at", None)
+    if exp is not None:
+        exp_utc = exp if exp.tzinfo is not None else exp.replace(tzinfo=timezone.utc)
+        if exp_utc < datetime.now(timezone.utc):
+            return {
+                "verified": False,
+                "suspicious": True,
+                "message": "This code has expired. Contact school admin for a new one.",
+            }
+
     if code_record.is_used:
         return {
             "verified": False,
@@ -324,14 +341,17 @@ def verify_parent_code(
             "message": "This code has already been used. Contact school admin if you need a new one.",
         }
 
-    # Mark code as used
+    if (user.role or "").strip().lower() != "superadmin" and str(user.school_id or "") != str(code_record.school_id):
+        raise HTTPException(status_code=403, detail="Code does not belong to your school")
+
+    # Mark code as used and bind to authenticated user.id
     code_record.is_used = True
-    code_record.used_by_user_id = req.parent_user_id
+    code_record.used_by_user_id = user.id
     code_record.used_at = datetime.now(timezone.utc)
 
     # Create parent-student link
     link = ParentStudentDB(
-        parent_user_id=req.parent_user_id,
+        parent_user_id=user.id,
         student_id=code_record.student_id,
         relation=code_record.relation,
         is_primary=True,

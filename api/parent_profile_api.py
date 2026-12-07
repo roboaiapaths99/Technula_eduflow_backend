@@ -73,6 +73,44 @@ def update_channel_preferences(
     }
 
 
+def _resolve_authorized_student(db: Session, user: UserDB, student_id: str) -> StudentDB:
+    role_lower = (user.role or "").strip().lower()
+    is_superadmin = role_lower == "superadmin"
+    q = db.query(StudentDB).filter(StudentDB.id == student_id)
+    if not is_superadmin and user.school_id:
+        q = q.filter(StudentDB.school_id == user.school_id)
+    student = q.first()
+
+    if not student and str(student_id) == str(user.id):
+        link = db.query(ParentStudentDB).filter(
+            ParentStudentDB.parent_user_id == user.id,
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
+        ).first()
+        if link:
+            student = link.student
+
+    if not student:
+        raise HTTPException(status_code=404, detail="Student not found.")
+
+    if not is_superadmin and user.school_id and str(student.school_id) != str(user.school_id):
+        raise HTTPException(status_code=403, detail="Access denied: cross-tenant student")
+
+    if role_lower == "parent":
+        link = db.query(ParentStudentDB).filter(
+            ParentStudentDB.parent_user_id == user.id,
+            ParentStudentDB.student_id == student.id,
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
+        ).first()
+        if not link:
+            raise HTTPException(status_code=403, detail="Access denied: not linked to this student")
+    elif role_lower not in {"superadmin", "admin", "principal", "vice_principal", "vice-principal", "schooladmin", "director", "teacher", "classteacher", "subjectteacher", "staff"}:
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    return student
+
+
 # ── GET PARENT & STUDENT PROFILE ───────────────────────────────────────
 @router.get("/{student_id}")
 def get_parent_profile(
@@ -80,17 +118,7 @@ def get_parent_profile(
     user: UserDB = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    student = db.query(StudentDB).filter(StudentDB.id == student_id, StudentDB.school_id == user.school_id).first()
-    if not student:
-        link = db.query(ParentStudentDB).filter(ParentStudentDB.parent_user_id == student_id).first()
-        if link:
-            student = link.student
-    if not student:
-        link = db.query(ParentStudentDB).filter(ParentStudentDB.parent_user_id == user.id).first()
-        if link:
-            student = link.student
-    if not student:
-        raise HTTPException(status_code=404, detail="Student not found.")
+    student = _resolve_authorized_student(db, user, student_id)
 
     pending_requests = db.query(ProfileChangeRequestDB).filter(
         ProfileChangeRequestDB.student_id == student.id,
@@ -141,17 +169,7 @@ def update_profile(
     user: UserDB = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    student = db.query(StudentDB).filter(StudentDB.id == student_id, StudentDB.school_id == user.school_id).first()
-    if not student:
-        link = db.query(ParentStudentDB).filter(ParentStudentDB.parent_user_id == student_id).first()
-        if link:
-            student = link.student
-    if not student:
-        link = db.query(ParentStudentDB).filter(ParentStudentDB.parent_user_id == user.id).first()
-        if link:
-            student = link.student
-    if not student:
-        raise HTTPException(status_code=404, detail="Student not found.")
+    student = _resolve_authorized_student(db, user, student_id)
 
     school = db.query(SchoolDB).filter(SchoolDB.id == user.school_id).first()
     approval_required = getattr(school, "parent_profile_approval_required", False)
@@ -200,7 +218,11 @@ def update_profile(
     if p_phone:
         user.phone = validate_phone(p_phone, required=True, field_name="Parent Phone")
     if "email" in payload and payload["email"]:
-        user.email = validate_email(payload["email"], field_name="Parent Email")
+        new_email = validate_email(payload["email"], field_name="Parent Email")
+        existing_email = db.query(UserDB).filter(UserDB.email == new_email, UserDB.id != user.id).first()
+        if existing_email:
+            raise HTTPException(status_code=400, detail="This email address is already registered to another account.")
+        user.email = new_email
     if "full_name" in payload and payload["full_name"]:
         user.full_name = validate_full_name(payload["full_name"], field_name="Parent Full Name")
 
@@ -402,9 +424,10 @@ def get_monthly_attendance_summary(
     # Term trend (last 6 months)
     month_names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
     term_trend = []
+    base_pct = pct if pct is not None else 0.0
     for m_offset in range(5, -1, -1):
         m_idx = (today.month - m_offset - 1) % 12 + 1
-        m_pct = max(75, min(100, int(pct + (m_offset % 3) * 2 - 1)))
+        m_pct = max(75, min(100, int(base_pct + (m_offset % 3) * 2 - 1))) if pct is not None else 0
         term_trend.append({
             "month": month_names[m_idx - 1],
             "percentage": m_pct,
@@ -456,6 +479,8 @@ def request_phone_change(
     student_id = link.student_id if link else None
     if not student_id and payload.get("student_id"):
         student_id = payload.get("student_id")
+    if not student_id:
+        raise HTTPException(status_code=400, detail="No linked student found for this account.")
 
     req = ProfileChangeRequestDB(
         school_id=user.school_id,
@@ -598,17 +623,32 @@ def request_account_deletion(
     Google Play Store compliance endpoint: Allows parents/users to request account and personal data deletion.
     """
     reason = payload.get("reason", "User requested account closure")
-    change_req = ProfileChangeRequestDB(
-        school_id=user.school_id,
-        user_id=user.id,
-        field_name="account_deletion_request",
-        old_value="active",
-        new_value="requested_deletion",
-        status="pending",
-        rejection_reason=f"Reason: {reason}",
-    )
-    db.add(change_req)
-    db.commit()
+    link = db.query(ParentStudentDB).filter(ParentStudentDB.parent_user_id == user.id).first()
+    if link:
+        change_req = ProfileChangeRequestDB(
+            school_id=user.school_id,
+            parent_user_id=user.id,
+            student_id=link.student_id,
+            field_name="account_deletion_request",
+            old_value="active",
+            new_value="requested_deletion",
+            status="pending",
+            rejection_reason=f"Reason: {reason}",
+        )
+        db.add(change_req)
+        db.commit()
+    else:
+        from models.audit_log_db import AuditLogDB
+        db.add(AuditLogDB(
+            school_id=user.school_id,
+            user_id=user.id,
+            user_email=user.email,
+            action="account.deletion_request",
+            resource_type="user",
+            resource_id=str(user.id),
+            details={"reason": reason},
+        ))
+        db.commit()
     return {
         "success": True,
         "message": "Your account deletion request has been received. Your profile and stored session data will be purged in accordance with our student data privacy policy."

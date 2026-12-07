@@ -29,7 +29,7 @@ from models.homework_db import HomeworkDB, HomeworkSubmissionDB
 from models.fee_structure_db import FeeStructureDB
 from models.fee_payment_db import FeePaymentDB
 from services.gemini_service import generate_academic_insights
-from auth.dependencies import get_current_user, require_role
+from auth.dependencies import get_current_user, require_role, require_school_match
 
 router = APIRouter(prefix="/parent", tags=["Parent Portal"])
 
@@ -127,11 +127,12 @@ def link_child_to_parent(
                 .first()
             )
         elif req.student_name:
+            from sqlalchemy import func as sa_func
             student = (
                 db.query(StudentDB)
                 .filter(
                     StudentDB.school_id == school_id,
-                    StudentDB.name.ilike(f"%{req.student_name.strip()}%"),
+                    sa_func.lower(StudentDB.name) == req.student_name.strip().lower(),
                     StudentDB.is_active == True,
                 )
                 .first()
@@ -163,9 +164,16 @@ def link_child_to_parent(
         .first()
     )
     if existing:
-        if code_verified and not existing.is_verified:
+        if code_verified and (not existing.is_verified or getattr(existing, "status", None) != "approved"):
             existing.is_verified = True
+            existing.status = "approved"
             db.commit()
+        if not existing.is_verified or getattr(existing, "status", None) != "approved":
+            return {
+                "status": "pending_approval",
+                "is_verified": False,
+                "message": "Your link request is awaiting School Admin approval.",
+            }
         return {
             "status": "already_linked",
             "is_verified": getattr(existing, "is_verified", True),
@@ -209,11 +217,7 @@ def link_child_to_parent(
         return {
             "status": "pending_approval",
             "verified": False,
-            "student_id": str(student.id),
-            "student_name": student.name,
-            "grade": student.grade,
-            "section": student.section,
-            "message": f"Link request submitted for {student.name}. Awaiting School Admin approval for security verification.",
+            "message": "Link request submitted. Awaiting School Admin approval for security verification.",
         }
 
 
@@ -226,9 +230,12 @@ def get_parent_children(
 ):
     """List all children linked to the authenticated parent with sibling phone auto-sync."""
     target_user_id = current_user.id
-    if (current_user.role or "").strip() == "SuperAdmin" and parent_user_id:
+    if (current_user.role or "").strip().lower() == "superadmin" and parent_user_id:
         target_user_id = parent_user_id
-    elif (current_user.role or "").lower() == "admin" and parent_user_id:
+    elif (current_user.role or "").strip().lower() in {"admin", "principal", "vice_principal", "vice-principal", "schooladmin", "director"} and parent_user_id:
+        target_user = db.query(UserDB).filter(UserDB.id == parent_user_id).first()
+        if target_user and target_user.school_id and str(target_user.school_id) != str(current_user.school_id):
+            raise HTTPException(status_code=403, detail="Access denied: parent belongs to another school")
         target_user_id = parent_user_id
 
     # Auto-reconcile siblings: If current_user has a registered phone, ensure any active student
@@ -417,12 +424,13 @@ def get_class_students(
     school_id: str,
     grade: str,
     section: str = "A",
-    current_user: UserDB = Depends(get_current_user),
+    current_user: UserDB = Depends(require_role(["Admin", "Teacher", "SuperAdmin"])),
     db: Session = Depends(get_db),
 ):
     """
     Returns active students in a specific grade-section of a school.
     """
+    require_school_match(current_user, school_id)
     students = (
         db.query(StudentDB)
         .filter(
@@ -459,18 +467,28 @@ def get_student_parent_overview(
         raise HTTPException(status_code=404, detail="Student not found")
 
     # Access control: Parent must have verified link, or user is Staff/Admin of same school, or SuperAdmin, or Student self
-    is_superadmin = (current_user.role or "").strip() == "SuperAdmin"
-    is_school_staff = current_user.school_id and str(current_user.school_id) == str(student.school_id) and (current_user.role or "").lower() in ["admin", "teacher"]
-    is_student_self = (current_user.role or "").lower() == "student" and (
-        student.admission_no.lower() in (current_user.email or "").lower() or
-        (current_user.full_name and current_user.full_name.lower() == student.name.lower())
+    role_lower = (current_user.role or "").strip().lower()
+    is_superadmin = role_lower == "superadmin"
+    is_school_staff = current_user.school_id and str(current_user.school_id) == str(student.school_id) and role_lower in {
+        "admin", "principal", "vice_principal", "vice-principal", "schooladmin", "director",
+        "teacher", "classteacher", "subjectteacher", "staff"
+    }
+    is_student_self = (
+        role_lower == "student"
+        and current_user.school_id
+        and str(current_user.school_id) == str(student.school_id)
+        and (
+            (student.admission_no and student.admission_no.lower() in (current_user.email or "").lower())
+            or (current_user.full_name and student.name and current_user.full_name.lower() == student.name.lower())
+        )
     )
 
     if not (is_superadmin or is_school_staff or is_student_self):
         link = db.query(ParentStudentDB).filter(
             ParentStudentDB.parent_user_id == current_user.id,
             ParentStudentDB.student_id == student_id,
-            ParentStudentDB.is_verified == True
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
         ).first()
         if not link:
             raise HTTPException(status_code=403, detail="Access denied: You are not authorized to view this student")
@@ -566,11 +584,20 @@ def get_student_parent_overview(
     absent_days = sum(1 for a in att_records if a.status in ["Absent", "absent"])
     late_days = sum(1 for a in att_records if a.status in ["Late", "late"])
 
-    # Announcements
+    # Announcements (scoped to parent/grade)
+    from sqlalchemy import func as _ann_func
+    _ann_targets = ["ALL", "PARENTS"]
+    _g_str = str(student.grade).strip() if getattr(student, "grade", None) else ""
+    if _g_str:
+        _ann_targets.append(f"GRADE_{_g_str.upper()}")
     announcements = (
         db.query(AnnouncementDB)
-        .filter(AnnouncementDB.school_id == student.school_id)
-        .order_by(AnnouncementDB.created_at.desc())
+        .filter(
+            AnnouncementDB.school_id == student.school_id,
+            _ann_func.upper(AnnouncementDB.target_role).in_(_ann_targets),
+            (AnnouncementDB.target_grade == None) | (AnnouncementDB.target_grade == "") | (AnnouncementDB.target_grade == _g_str),
+        )
+        .order_by(AnnouncementDB.is_pinned.desc(), AnnouncementDB.created_at.desc())
         .limit(5)
         .all()
     )
@@ -735,11 +762,20 @@ def get_student_daily_digest(
         "next_due_date": next_due_date,
     }
 
-    # 4. Announcements
+    # 4. Announcements (scoped to parent/grade)
+    from sqlalchemy import func as _digest_ann_func
+    _d_targets = ["ALL", "PARENTS"]
+    _d_grade = str(student.grade).strip() if getattr(student, "grade", None) else ""
+    if _d_grade:
+        _d_targets.append(f"GRADE_{_d_grade.upper()}")
     latest_ann = (
         db.query(AnnouncementDB)
-        .filter(AnnouncementDB.school_id == student.school_id)
-        .order_by(AnnouncementDB.created_at.desc())
+        .filter(
+            AnnouncementDB.school_id == student.school_id,
+            _digest_ann_func.upper(AnnouncementDB.target_role).in_(_d_targets),
+            (AnnouncementDB.target_grade == None) | (AnnouncementDB.target_grade == "") | (AnnouncementDB.target_grade == _d_grade),
+        )
+        .order_by(AnnouncementDB.is_pinned.desc(), AnnouncementDB.created_at.desc())
         .first()
     )
     ann_data = {

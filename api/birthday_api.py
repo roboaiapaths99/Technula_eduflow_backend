@@ -13,7 +13,7 @@ from models.student_db import StudentDB
 from models.school import SchoolDB
 from models.parent_student_db import ParentStudentDB
 from models.user_db import UserDB
-from auth.dependencies import get_current_user, require_role
+from auth.dependencies import get_current_user, require_role, require_school_match
 from services.notification_service import dispatch_multi_channel_notification
 
 router = APIRouter(prefix="/birthdays", tags=["Birthday Engine"])
@@ -29,6 +29,8 @@ def get_today_birthdays(
     db: Session = Depends(get_db),
 ):
     target_school_id = school_id or user.school_id
+    if target_school_id:
+        require_school_match(user, str(target_school_id))
     today = date.today()
     students = db.query(StudentDB).filter(
         StudentDB.school_id == target_school_id,
@@ -38,9 +40,14 @@ def get_today_birthdays(
         extract("day", StudentDB.dob) == today.day,
     ).all()
 
+    role_lower = (user.role or "").strip().lower()
+    can_see_phones = role_lower in {
+        "superadmin", "admin", "principal", "vice_principal", "vice-principal",
+        "schooladmin", "director", "teacher", "classteacher", "subjectteacher", "staff"
+    }
     res = []
     for s in students:
-        res.append({
+        entry = {
             "student_id": str(s.id),
             "id": str(s.id),
             "name": s.name,
@@ -48,9 +55,11 @@ def get_today_birthdays(
             "grade": s.grade,
             "section": s.section,
             "photo_url": s.photo_url,
-            "father_phone": s.father_phone,
-            "mother_phone": s.mother_phone,
-        })
+        }
+        if can_see_phones:
+            entry["father_phone"] = s.father_phone
+            entry["mother_phone"] = s.mother_phone
+        res.append(entry)
     return {
         "count": len(res),
         "date": today.isoformat(),
@@ -81,7 +90,11 @@ def trigger_birthday_wishes(
 
     for s in students:
         # Find linked parent user
-        link = db.query(ParentStudentDB).filter(ParentStudentDB.student_id == s.id).first()
+        link = db.query(ParentStudentDB).filter(
+            ParentStudentDB.student_id == s.id,
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
+        ).first()
         parent_user_id = link.parent_user_id if link else None
         phone = (link.parent.phone if link and link.parent else None) or s.father_phone or s.mother_phone
         email = (link.parent.email if link and link.parent else None)

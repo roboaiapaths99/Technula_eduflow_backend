@@ -357,7 +357,8 @@ def register_parent(payload: ParentRegisterRequest):
         token = create_access_token({
             "sub": str(new_user.id),
             "role": new_user.role,
-            "school_id": str(new_user.school_id)
+            "school_id": str(new_user.school_id),
+            "pwd_v": compute_password_version(new_user.password_hash),
         })
 
         return {
@@ -750,10 +751,12 @@ def parent_send_otp(payload: ParentSendOtpRequest):
                 logger.warning(f"[PARENT OTP][DEV] Mobile: +91******{clean_phone[-4:]} | OTP: {otp}")
             else:
                 logger.warning(f"[PARENT OTP] SMS delivery failed for +91******{clean_phone[-4:]}")
-            if not is_dev and settings.effective_sms_api_key:
+            if not is_dev:
                 raise HTTPException(
-                    status_code=502,
+                    status_code=502 if settings.effective_sms_api_key else 503,
                     detail="Failed to deliver SMS verification code to your mobile number. Please verify number or try again shortly."
+                    if settings.effective_sms_api_key
+                    else "SMS verification service is not configured. Please contact support."
                 )
 
         resp = {
@@ -814,8 +817,7 @@ def parent_verify_otp(payload: ParentVerifyOtpRequest):
             if db_token.token != payload.otp.strip():
                 db.commit()
                 raise HTTPException(status_code=400, detail="Incorrect verification code. Please check and try again.")
-            if not (db_token.expires_at and db_token.expires_at.year > 2030):
-                db_token.is_used = True
+            db_token.is_used = True
             db.commit()
             if cache_key in _parent_otps:
                 del _parent_otps[cache_key]
@@ -839,6 +841,10 @@ def parent_verify_otp(payload: ParentVerifyOtpRequest):
             UserDB.phone == clean_phone,
             UserDB.role == "Parent"
         ).first()
+        if user and (not getattr(user, "is_active", True) or getattr(user, "deleted_at", None) is not None):
+            raise HTTPException(status_code=403, detail="Account is inactive or deactivated.")
+        if school and getattr(school, "is_suspended", False):
+            raise HTTPException(status_code=403, detail="School account is currently suspended.")
 
         # Check if already linked with approved students
         has_links = False
@@ -860,7 +866,8 @@ def parent_verify_otp(payload: ParentVerifyOtpRequest):
             token = create_access_token({
                 "sub": str(user.id),
                 "role": user.role,
-                "school_id": str(user.school_id)
+                "school_id": str(user.school_id),
+                "pwd_v": compute_password_version(user.password_hash),
             })
             return {
                 "status": "AUTHENTICATED",
@@ -886,7 +893,8 @@ def parent_verify_otp(payload: ParentVerifyOtpRequest):
             token = create_access_token({
                 "sub": str(user.id),
                 "role": user.role,
-                "school_id": str(user.school_id)
+                "school_id": str(user.school_id),
+                "pwd_v": compute_password_version(user.password_hash),
             })
             return {
                 "status": "PENDING_APPROVAL",
@@ -1085,7 +1093,8 @@ def parent_confirm_primary(payload: ParentConfirmPrimaryRequest):
         token = create_access_token({
             "sub": str(user.id),
             "role": user.role,
-            "school_id": str(user.school_id)
+            "school_id": str(user.school_id),
+            "pwd_v": compute_password_version(user.password_hash),
         })
 
         return {
@@ -1215,9 +1224,17 @@ def parent_onboarding_send_otp(payload: OnboardingSendOtpRequest):
 
         is_dev = settings.DATABASE_URL.startswith("sqlite")
         if not sms_sent:
-            logger.warning(f"[PARENT ONBOARDING OTP] Mobile: +91{clean_phone} | OTP: {otp}")
-            if not is_dev and settings.effective_sms_api_key:
-                raise HTTPException(status_code=502, detail="Failed to deliver SMS verification code.")
+            if is_dev:
+                logger.warning(f"[PARENT ONBOARDING OTP][DEV] Mobile: +91******{clean_phone[-4:]} | OTP: {otp}")
+            else:
+                logger.warning(f"[PARENT ONBOARDING OTP] SMS delivery failed for +91******{clean_phone[-4:]}")
+            if not is_dev:
+                raise HTTPException(
+                    status_code=502 if settings.effective_sms_api_key else 503,
+                    detail="Failed to deliver SMS verification code."
+                    if settings.effective_sms_api_key
+                    else "SMS verification service is not configured. Please contact support."
+                )
 
         resp = {
             "success": True,
@@ -1319,6 +1336,7 @@ def parent_onboarding_link_code(payload: OnboardingLinkCodeRequest):
             "sub": str(user.id),
             "role": user.role,
             "school_id": str(user.school_id),
+            "pwd_v": compute_password_version(user.password_hash),
         })
         return {
             "status": "AUTHENTICATED",
@@ -1428,6 +1446,7 @@ def parent_onboarding_request_access(payload: OnboardingAccessRequestPayload):
             "sub": str(user.id),
             "role": user.role,
             "school_id": str(user.school_id),
+            "pwd_v": compute_password_version(user.password_hash),
         })
         return {
             "status": "PENDING_APPROVAL",
@@ -1494,13 +1513,16 @@ def superadmin_send_otp(payload: SuperAdminSendOtpRequest):
 
     is_dev = settings.DATABASE_URL.startswith("sqlite")
     if not sms_sent:
-        logger.warning(f"============================================================")
-        logger.warning(f"[SUPERADMIN OTP] Mobile: +91{clean_phone} | OTP: {otp}")
-        logger.warning(f"============================================================")
-        if not is_dev and settings.effective_sms_api_key:
+        if is_dev:
+            logger.warning(f"[SUPERADMIN OTP][DEV] Mobile: +91******{clean_phone[-4:]} | OTP: {otp}")
+        else:
+            logger.warning(f"[SUPERADMIN OTP] SMS delivery failed for +91******{clean_phone[-4:]}")
+        if not is_dev:
             raise HTTPException(
-                status_code=502,
+                status_code=502 if settings.effective_sms_api_key else 503,
                 detail="Failed to deliver SMS verification code to your mobile number. Please check SMS gateway credentials or try again."
+                if settings.effective_sms_api_key
+                else "SMS verification service is not configured."
             )
 
     resp = {
@@ -1588,7 +1610,8 @@ def superadmin_verify_otp(payload: SuperAdminVerifyOtpRequest):
         token = create_access_token({
             "sub": str(user.id),
             "role": "SuperAdmin",
-            "school_id": None
+            "school_id": None,
+            "pwd_v": compute_password_version(user.password_hash),
         })
 
         return {

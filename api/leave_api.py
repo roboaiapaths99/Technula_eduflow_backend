@@ -35,7 +35,7 @@ def apply_leave(
     if not from_date_str or not reason:
         raise HTTPException(status_code=400, detail="from_date and reason are required")
 
-    # Verify student belongs to same school if student_id provided
+    # Verify student belongs to same school and parent ownership if student_id provided
     if student_id:
         student = db.query(StudentDB).filter(
             StudentDB.id == student_id,
@@ -43,9 +43,22 @@ def apply_leave(
         ).first()
         if not student:
             raise HTTPException(status_code=404, detail="Student not found")
+        if (user.role or "").strip().lower() == "parent":
+            from models.parent_student_db import ParentStudentDB
+            linked = db.query(ParentStudentDB).filter(
+                ParentStudentDB.parent_user_id == user.id,
+                ParentStudentDB.student_id == student_id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
+            ).first()
+            if not linked:
+                raise HTTPException(status_code=403, detail="Access denied: not linked to this student")
 
-    from_d = datetime.strptime(from_date_str, "%Y-%m-%d").date()
-    to_d = datetime.strptime(to_date_str, "%Y-%m-%d").date()
+    try:
+        from_d = datetime.strptime(from_date_str, "%Y-%m-%d").date()
+        to_d = datetime.strptime(to_date_str, "%Y-%m-%d").date()
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Dates must be in YYYY-MM-DD format")
 
     if from_d > to_d:
         raise HTTPException(status_code=400, detail="from_date cannot be after to_date")
@@ -113,14 +126,24 @@ def get_student_leaves(
     user=Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    # Verify student belongs to user's school
-    if user.role != "SuperAdmin":
+    # Verify student belongs to user's school & parent ownership
+    if (user.role or "").strip().lower() != "superadmin":
         student = db.query(StudentDB).filter(
             StudentDB.id == student_id,
             StudentDB.school_id == user.school_id,
         ).first()
         if not student:
             raise HTTPException(status_code=404, detail="Student not found")
+        if (user.role or "").strip().lower() == "parent":
+            from models.parent_student_db import ParentStudentDB
+            linked = db.query(ParentStudentDB).filter(
+                ParentStudentDB.parent_user_id == user.id,
+                ParentStudentDB.student_id == student_id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
+            ).first()
+            if not linked:
+                raise HTTPException(status_code=403, detail="Access denied: not linked to this student")
 
     leaves = db.query(LeaveRequestDB).filter(
         LeaveRequestDB.student_id == student_id
@@ -162,7 +185,7 @@ def review_leave(
         raise HTTPException(status_code=404, detail="Leave request not found")
 
     # Verify leave belongs to user's school
-    if user.role != "SuperAdmin" and str(leave.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(leave.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
 
     leave.status = status
@@ -231,7 +254,7 @@ def review_leave(
             dispatch_multi_channel_notification(
                 db=db,
                 school_id=str(leave.school_id),
-                user_id=str(leave.parent_user_id),
+                user_id=str(leave.user_id),
                 title=title,
                 message=msg,
                 event_type=f"LEAVE_{status}",

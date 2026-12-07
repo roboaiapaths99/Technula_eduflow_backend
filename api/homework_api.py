@@ -189,7 +189,7 @@ def get_student_homework(
         raise HTTPException(status_code=404, detail="Student not found")
 
     # Verify student access
-    if user.role != "SuperAdmin":
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin":
         if (user.role or "").strip().lower() in ["parent", "student"]:
             link = db.query(ParentStudentDB).filter(
                 ParentStudentDB.parent_user_id == user.id,
@@ -268,7 +268,7 @@ def get_homework_submissions(
         raise HTTPException(status_code=404, detail="Homework not found")
 
     # Verify homework belongs to user's school
-    if user.role != "SuperAdmin" and str(hw.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(hw.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
 
     students = db.query(StudentDB).filter(
@@ -542,7 +542,7 @@ def update_submissions(
     if not hw:
         raise HTTPException(status_code=404, detail="Homework not found")
 
-    if user.role != "SuperAdmin" and str(hw.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(hw.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
 
     submissions_data = payload.get("submissions", [])
@@ -618,7 +618,7 @@ def approve_student_homework(
     if not hw:
         raise HTTPException(status_code=404, detail="Homework not found")
 
-    if user.role != "SuperAdmin" and str(hw.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(hw.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
 
     sub = db.query(HomeworkSubmissionDB).filter(
@@ -675,7 +675,7 @@ def update_homework(
     if not hw:
         raise HTTPException(status_code=404, detail="Homework not found")
 
-    if user.role != "SuperAdmin" and str(hw.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(hw.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
 
     if "title" in payload and payload["title"]:
@@ -703,7 +703,7 @@ def delete_homework(
     if not hw:
         raise HTTPException(status_code=404, detail="Homework not found")
 
-    if user.role != "SuperAdmin" and str(hw.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(hw.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
 
     # Delete submissions first

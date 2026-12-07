@@ -39,7 +39,7 @@ def require_feature(feature_key: str):
         db: Session = Depends(get_db),
     ):
         # SuperAdmin bypasses plan checks
-        if (user.role or "").strip() == "SuperAdmin":
+        if (user.role or "").strip().lower() == "superadmin":
             return True
 
         is_parent = (user.role or "").strip().lower() in ["parent", "student"]
@@ -51,7 +51,9 @@ def require_feature(feature_key: str):
         effective_school_id = user.school_id
         if not effective_school_id and is_parent:
             link = db.query(ParentStudentDB).filter(
-                ParentStudentDB.parent_user_id == user.id
+                ParentStudentDB.parent_user_id == user.id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
             ).first()
             if link and link.school_id:
                 effective_school_id = link.school_id
@@ -133,7 +135,7 @@ def get_school_quota(user: UserDB = Depends(get_current_user), db: Session = Dep
     Returns the school's current quota limits from their subscription.
     Useful for displaying usage bars in the frontend.
     """
-    if (user.role or "").strip() == "SuperAdmin":
+    if (user.role or "").strip().lower() == "superadmin":
         return {"max_students": 99999, "max_staff": 99999, "plan_tier": "enterprise"}
 
     if not user.school_id:

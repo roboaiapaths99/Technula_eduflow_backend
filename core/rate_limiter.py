@@ -47,10 +47,23 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
                 break
 
         if rule and request.method in ["POST", "PUT"]:
-            client_ip = request.client.host if request.client else "unknown"
+            peer_ip = request.client.host if request.client else "unknown"
+            # Only trust proxy headers when the direct peer is a local/private reverse proxy
+            is_trusted_proxy = peer_ip in ("127.0.0.1", "::1") or peer_ip.startswith(("10.", "192.168.", "172.16.", "172.17.", "172.18.", "172.19.", "172.2", "172.30.", "172.31."))
+            if is_trusted_proxy:
+                xff = request.headers.get("X-Forwarded-For")
+                client_ip = (request.headers.get("X-Real-IP") or (xff.split(",")[-1].strip() if xff else None) or peer_ip)
+            else:
+                client_ip = peer_ip
             key = f"{client_ip}:{rule.prefix}"
             now = time.time()
             cutoff = now - rule.window_seconds
+
+            # Periodically prune stale buckets to prevent unbounded memory growth
+            if len(self._history) > 5000:
+                stale_keys = [k for k, ts in self._history.items() if not ts or ts[-1] <= cutoff]
+                for sk in stale_keys:
+                    del self._history[sk]
 
             # Clean expired timestamps
             timestamps = [t for t in self._history[key] if t > cutoff]

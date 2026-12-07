@@ -190,7 +190,8 @@ def get_messages(
     """Get paginated messages for a conversation."""
     # Verify user is part of this conversation
     user_id = str(user.id)
-    if user_id not in conversation_id and user.role != "SuperAdmin":
+    role_lower = (getattr(user, "role", "") or "").strip().lower()
+    if user_id not in conversation_id and role_lower != "superadmin":
         raise HTTPException(status_code=403, detail="Access denied to this conversation")
 
     q = db.query(ChatMessageDB).filter(ChatMessageDB.conversation_id == conversation_id)
@@ -221,7 +222,8 @@ def send_message(
     db: Session = Depends(get_db),
 ):
     """Send a message (text, image, voice, video, or file)."""
-    school_id = str(user.school_id)  # SECURE: from JWT
+    role_lower = (getattr(user, "role", "") or "").strip().lower()
+    school_id = str(user.school_id) if getattr(user, "school_id", None) else None
 
     if payload.message_type == "TEXT" and not payload.content:
         raise HTTPException(status_code=400, detail="Text messages must have content")
@@ -232,14 +234,17 @@ def send_message(
     receiver = db.query(UserDB).filter(UserDB.id == payload.receiver_user_id).first()
     if not receiver:
         raise HTTPException(status_code=404, detail="Receiver not found")
-    if user.role != "SuperAdmin" and str(receiver.school_id) != school_id:
+    if role_lower != "superadmin" and str(receiver.school_id) != str(school_id or ""):
         raise HTTPException(status_code=403, detail="Cannot message users from another school")
+    effective_school_id = school_id or (str(receiver.school_id) if getattr(receiver, "school_id", None) else None)
+    if not effective_school_id:
+        raise HTTPException(status_code=400, detail="School context required to send message")
 
     clean_content = sanitize_text(payload.content) if payload.content else None
     conv_id = _make_conversation_id(str(user.id), str(payload.receiver_user_id))
 
     msg = ChatMessageDB(
-        school_id=school_id,
+        school_id=effective_school_id,
         conversation_id=conv_id,
         sender_user_id=user.id,
         receiver_user_id=payload.receiver_user_id,

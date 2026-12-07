@@ -20,8 +20,13 @@ if config.config_file_name is not None:
 
 target_metadata = Base.metadata
 
-# Dynamic database URL override from application settings
-config.set_main_option("sqlalchemy.url", settings.DATABASE_URL)
+# Dynamic database URL override from application settings (normalize for psycopg2)
+_db_url = settings.DATABASE_URL
+if _db_url.startswith("postgresql://"):
+    _db_url = _db_url.replace("postgresql://", "postgresql+psycopg2://", 1)
+if "postgresql" in _db_url and not any(h in _db_url for h in ("localhost", "127.0.0.1", "@postgres:", "@db:")) and "sslmode=" not in _db_url:
+    _db_url += ("&" if "?" in _db_url else "?") + "sslmode=require"
+config.set_main_option("sqlalchemy.url", _db_url)
 
 
 def run_migrations_offline() -> None:

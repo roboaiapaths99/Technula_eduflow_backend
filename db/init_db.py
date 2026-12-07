@@ -14,6 +14,21 @@ def run_migrations():
     """Ensure newly added columns exist in existing tables without dropping data."""
     try:
         with engine.connect() as conn:
+            is_pg = conn.dialect.name == "postgresql"
+            DT_TYPE = "TIMESTAMP WITH TIME ZONE" if is_pg else "DATETIME"
+            UUID_TYPE = "UUID" if is_pg else "CHAR(36)"
+            BOOL_FALSE = "FALSE" if is_pg else "0"
+            BOOL_TRUE = "TRUE" if is_pg else "1"
+
+            def _safe_exec(sql: str, params: dict | None = None, label: str = ""):
+                try:
+                    with conn.begin_nested():
+                        conn.execute(text(sql), params or {})
+                    if label:
+                        print(label)
+                except Exception as mig_ex:
+                    print(f"[DB Migration] Notice ({label or sql[:40]}): {mig_ex}")
+
             inspector = inspect(conn)
             table_names = inspector.get_table_names()
 
@@ -29,21 +44,20 @@ def run_migrations():
                     ("signature_url", "VARCHAR(500)"),
                     # SaaS multi-tenant fields
                     ("code", "VARCHAR(50)"),
-                    ("is_suspended", "BOOLEAN DEFAULT 0"),
+                    ("is_suspended", f"BOOLEAN DEFAULT {BOOL_FALSE}"),
                     ("max_students", "INTEGER DEFAULT 500"),
                     ("max_teachers", "INTEGER DEFAULT 50"),
-                    ("trial_ends_at", "DATETIME"),
+                    ("trial_ends_at", DT_TYPE),
                     ("subscription_plan", "VARCHAR(30) DEFAULT 'starter'"),
                     ("brand_color", "VARCHAR(30) DEFAULT '#635bff'"),
                     ("powered_by_text", "VARCHAR(100) DEFAULT 'Powered by Technula-Gaj'"),
-                    ("parent_profile_approval_required", "BOOLEAN DEFAULT 0"),
+                    ("parent_profile_approval_required", f"BOOLEAN DEFAULT {BOOL_FALSE}"),
                     ("birthday_template", "TEXT"),
                 ]
 
                 for col_name, col_type in new_school_cols:
                     if col_name not in school_cols:
-                        conn.execute(text(f"ALTER TABLE schools ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to schools table.")
+                        _safe_exec(f"ALTER TABLE schools ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to schools table.")
 
                 # Backfill schools that have NULL code
                 rows = conn.execute(text("SELECT id, name FROM schools WHERE code IS NULL")).fetchall()
@@ -53,26 +67,24 @@ def run_migrations():
                     clean_name = "".join(c for c in s_name.upper() if c.isalnum())
                     prefix = clean_name[:4] if len(clean_name) >= 4 else clean_name.ljust(4, "X")
                     code_cand = f"{prefix}01"
-                    conn.execute(text("UPDATE schools SET code = :code WHERE id = :id"), {"code": code_cand, "id": s_id})
-                    print(f"[DB Migration] Generated school code {code_cand} for {s_name}")
+                    _safe_exec("UPDATE schools SET code = :code WHERE id = :id", {"code": code_cand, "id": s_id}, label=f"[DB Migration] Generated school code {code_cand} for {s_name}")
 
             # Check users table
             if "users" in table_names:
                 user_cols = {c["name"] for c in inspector.get_columns("users")}
                 new_user_cols = [
-                    ("allow_whatsapp", "BOOLEAN DEFAULT 1"),
-                    ("allow_email", "BOOLEAN DEFAULT 1"),
-                    ("allow_sms", "BOOLEAN DEFAULT 0"),
-                    ("must_reset_password", "BOOLEAN DEFAULT 0"),
+                    ("allow_whatsapp", f"BOOLEAN DEFAULT {BOOL_TRUE}"),
+                    ("allow_email", f"BOOLEAN DEFAULT {BOOL_TRUE}"),
+                    ("allow_sms", f"BOOLEAN DEFAULT {BOOL_FALSE}"),
+                    ("must_reset_password", f"BOOLEAN DEFAULT {BOOL_FALSE}"),
                     ("permissions_json", "TEXT"),
-                    ("updated_at", "DATETIME"),
-                    ("updated_by", "CHAR(36)"),
-                    ("deleted_at", "DATETIME"),
+                    ("updated_at", DT_TYPE),
+                    ("updated_by", UUID_TYPE),
+                    ("deleted_at", DT_TYPE),
                 ]
                 for col_name, col_type in new_user_cols:
                     if col_name not in user_cols:
-                        conn.execute(text(f"ALTER TABLE users ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to users table.")
+                        _safe_exec(f"ALTER TABLE users ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to users table.")
 
             # Check students table
             if "students" in table_names:
@@ -92,64 +104,59 @@ def run_migrations():
                     ("previous_school", "VARCHAR(255)"),
                     ("stream", "VARCHAR(50)"),
                     ("elective_subject_ids_json", "TEXT"),
-                    ("is_active", "BOOLEAN DEFAULT 1"),
-                    ("updated_at", "DATETIME"),
-                    ("updated_by", "CHAR(36)"),
-                    ("deleted_at", "DATETIME"),
+                    ("is_active", f"BOOLEAN DEFAULT {BOOL_TRUE}"),
+                    ("updated_at", DT_TYPE),
+                    ("updated_by", UUID_TYPE),
+                    ("deleted_at", DT_TYPE),
                 ]
                 for col_name, col_type in new_student_cols:
                     if col_name not in student_cols:
-                        conn.execute(text(f"ALTER TABLE students ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to students table.")
+                        _safe_exec(f"ALTER TABLE students ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to students table.")
 
             # Check attendance table
             if "attendance" in table_names:
                 att_cols = {c["name"] for c in inspector.get_columns("attendance")}
                 new_att_cols = [
-                    ("updated_at", "DATETIME"),
-                    ("updated_by", "CHAR(36)"),
+                    ("updated_at", DT_TYPE),
+                    ("updated_by", UUID_TYPE),
                 ]
                 for col_name, col_type in new_att_cols:
                     if col_name not in att_cols:
-                        conn.execute(text(f"ALTER TABLE attendance ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to attendance table.")
+                        _safe_exec(f"ALTER TABLE attendance ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to attendance table.")
 
             # Check fee_payments table
             if "fee_payments" in table_names:
                 fee_cols = {c["name"] for c in inspector.get_columns("fee_payments")}
                 new_fee_cols = [
-                    ("updated_at", "DATETIME"),
-                    ("updated_by", "CHAR(36)"),
+                    ("updated_at", DT_TYPE),
+                    ("updated_by", UUID_TYPE),
                     ("academic_year", "VARCHAR(20)"),
                     ("fine_waiver", "FLOAT DEFAULT 0.0"),
                     ("waiver_reason", "TEXT"),
-                    ("waived_by", "CHAR(36)"),
-                    ("waived_at", "DATETIME"),
+                    ("waived_by", UUID_TYPE),
+                    ("waived_at", DT_TYPE),
                 ]
                 for col_name, col_type in new_fee_cols:
                     if col_name not in fee_cols:
-                        conn.execute(text(f"ALTER TABLE fee_payments ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to fee_payments table.")
+                        _safe_exec(f"ALTER TABLE fee_payments ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to fee_payments table.")
 
             # Check fee_structures table
             if "fee_structures" in table_names:
                 fs_cols = {c["name"] for c in inspector.get_columns("fee_structures")}
                 if "max_fine" not in fs_cols:
-                    conn.execute(text("ALTER TABLE fee_structures ADD COLUMN max_fine FLOAT"))
-                    print("[DB Migration] Added max_fine to fee_structures table.")
+                    _safe_exec("ALTER TABLE fee_structures ADD COLUMN max_fine FLOAT", label="[DB Migration] Added max_fine to fee_structures table.")
 
             # Check homework table
             if "homework" in table_names:
                 hw_cols = {c["name"] for c in inspector.get_columns("homework")}
                 new_hw_cols = [
-                    ("updated_at", "DATETIME"),
-                    ("updated_by", "CHAR(36)"),
+                    ("updated_at", DT_TYPE),
+                    ("updated_by", UUID_TYPE),
                     ("submission_mode", "VARCHAR(30) DEFAULT 'ONLINE_UPLOAD'"),
                 ]
                 for col_name, col_type in new_hw_cols:
                     if col_name not in hw_cols:
-                        conn.execute(text(f"ALTER TABLE homework ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to homework table.")
+                        _safe_exec(f"ALTER TABLE homework ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to homework table.")
 
             # Check homework_submissions table
             if "homework_submissions" in table_names:
@@ -157,25 +164,23 @@ def run_migrations():
                 new_sub_cols = [
                     ("submission_file_url", "VARCHAR(500)"),
                     ("submission_file_name", "VARCHAR(255)"),
-                    ("is_approved", "BOOLEAN DEFAULT 0"),
-                    ("approved_at", "DATETIME"),
+                    ("is_approved", f"BOOLEAN DEFAULT {BOOL_FALSE}"),
+                    ("approved_at", DT_TYPE),
                 ]
                 for col_name, col_type in new_sub_cols:
                     if col_name not in sub_cols:
-                        conn.execute(text(f"ALTER TABLE homework_submissions ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to homework_submissions table.")
+                        _safe_exec(f"ALTER TABLE homework_submissions ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to homework_submissions table.")
 
             # Check timetable_slots table
             if "timetable_slots" in table_names:
                 tt_cols = {c["name"] for c in inspector.get_columns("timetable_slots")}
                 new_tt_cols = [
-                    ("updated_at", "DATETIME"),
-                    ("updated_by", "CHAR(36)"),
+                    ("updated_at", DT_TYPE),
+                    ("updated_by", UUID_TYPE),
                 ]
                 for col_name, col_type in new_tt_cols:
                     if col_name not in tt_cols:
-                        conn.execute(text(f"ALTER TABLE timetable_slots ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to timetable_slots table.")
+                        _safe_exec(f"ALTER TABLE timetable_slots ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to timetable_slots table.")
 
             # Check school_payment_configs table
             if "school_payment_configs" in table_names:
@@ -190,8 +195,7 @@ def run_migrations():
                 ]
                 for col_name, col_type in new_cfg_cols:
                     if col_name not in cfg_cols:
-                        conn.execute(text(f"ALTER TABLE school_payment_configs ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to school_payment_configs table.")
+                        _safe_exec(f"ALTER TABLE school_payment_configs ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to school_payment_configs table.")
 
             # Check subjects table (Phase 4 curriculum extensions)
             if "subjects" in table_names:
@@ -202,38 +206,36 @@ def run_migrations():
                     ("applicable_sections_json", "TEXT"),
                     ("applicable_streams_json", "TEXT"),
                     ("subject_type", "VARCHAR(20) DEFAULT 'core'"),
-                    ("is_active", "BOOLEAN DEFAULT 1"),
+                    ("is_active", f"BOOLEAN DEFAULT {BOOL_TRUE}"),
                     ("creation_source", "VARCHAR(40) DEFAULT 'manual'"),
                     ("review_status", "VARCHAR(30) DEFAULT 'reviewed'"),
-                    ("updated_at", "DATETIME"),
+                    ("updated_at", DT_TYPE),
                 ]
                 for col_name, col_type in new_subj_cols:
                     if col_name not in subj_cols:
-                        conn.execute(text(f"ALTER TABLE subjects ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to subjects table.")
-                conn.execute(text("UPDATE subjects SET subject_type = 'core' WHERE subject_type IS NULL"))
-                conn.execute(text("UPDATE subjects SET is_active = 1 WHERE is_active IS NULL"))
+                        _safe_exec(f"ALTER TABLE subjects ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to subjects table.")
+                _safe_exec("UPDATE subjects SET subject_type = 'core' WHERE subject_type IS NULL")
+                _safe_exec(f"UPDATE subjects SET is_active = {BOOL_TRUE} WHERE is_active IS NULL")
 
             # Check teacher_assignments table (Phase 4 academic year & curriculum level extensions)
             if "teacher_assignments" in table_names:
                 ta_cols = {c["name"] for c in inspector.get_columns("teacher_assignments")}
                 new_ta_cols = [
                     ("academic_year", "VARCHAR(20) DEFAULT '2025-26'"),
-                    ("curriculum_level_id", "CHAR(36)"),
+                    ("curriculum_level_id", UUID_TYPE),
                     ("stream", "VARCHAR(50)"),
-                    ("is_active", "BOOLEAN DEFAULT 1"),
-                    ("updated_at", "DATETIME"),
+                    ("is_active", f"BOOLEAN DEFAULT {BOOL_TRUE}"),
+                    ("updated_at", DT_TYPE),
                 ]
                 for col_name, col_type in new_ta_cols:
                     if col_name not in ta_cols:
-                        conn.execute(text(f"ALTER TABLE teacher_assignments ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to teacher_assignments table.")
-                conn.execute(text(
+                        _safe_exec(f"ALTER TABLE teacher_assignments ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to teacher_assignments table.")
+                _safe_exec(
                     "UPDATE teacher_assignments SET academic_year = COALESCE("
                     "(SELECT academic_year FROM schools WHERE schools.id = teacher_assignments.school_id), '2025-26'"
                     ") WHERE academic_year IS NULL OR academic_year = ''"
-                ))
-                conn.execute(text("UPDATE teacher_assignments SET is_active = 1 WHERE is_active IS NULL"))
+                )
+                _safe_exec(f"UPDATE teacher_assignments SET is_active = {BOOL_TRUE} WHERE is_active IS NULL")
 
             # Check exams table (Phase 6 hierarchy & lifecycle)
             if "exams" in table_names:
@@ -249,63 +251,60 @@ def run_migrations():
                     ("passing_percentage", "FLOAT DEFAULT 33.0"),
                     ("instructions", "TEXT"),
                     ("lifecycle_status", "VARCHAR(30) DEFAULT 'DRAFT'"),
-                    ("schedule_published", "BOOLEAN DEFAULT 0"),
-                    ("schedule_published_at", "DATETIME"),
-                    ("results_published_at", "DATETIME"),
-                    ("needs_review", "BOOLEAN DEFAULT 0"),
+                    ("schedule_published", f"BOOLEAN DEFAULT {BOOL_FALSE}"),
+                    ("schedule_published_at", DT_TYPE),
+                    ("results_published_at", DT_TYPE),
+                    ("needs_review", f"BOOLEAN DEFAULT {BOOL_FALSE}"),
                     ("idempotency_key", "VARCHAR(100)"),
-                    ("updated_at", "DATETIME"),
+                    ("updated_at", DT_TYPE),
                 ]
                 for col_name, col_type in new_ex_cols:
                     if col_name not in ex_cols:
-                        conn.execute(text(f"ALTER TABLE exams ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to exams table.")
-                conn.execute(text(
+                        _safe_exec(f"ALTER TABLE exams ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to exams table.")
+                _safe_exec(
                     "UPDATE exams SET academic_year = COALESCE("
                     "(SELECT academic_year FROM schools WHERE schools.id = exams.school_id), '2025-26'"
                     ") WHERE academic_year IS NULL OR academic_year = ''"
-                ))
-                conn.execute(text("UPDATE exams SET start_date = date WHERE start_date IS NULL"))
-                conn.execute(text("UPDATE exams SET end_date = date WHERE end_date IS NULL"))
-                conn.execute(text(
-                    "UPDATE exams SET lifecycle_status = CASE WHEN is_published = 1 THEN 'RESULTS_PUBLISHED' ELSE 'DRAFT' END "
+                )
+                _safe_exec("UPDATE exams SET start_date = date WHERE start_date IS NULL")
+                _safe_exec("UPDATE exams SET end_date = date WHERE end_date IS NULL")
+                _safe_exec(
+                    f"UPDATE exams SET lifecycle_status = CASE WHEN is_published = {BOOL_TRUE} THEN 'RESULTS_PUBLISHED' ELSE 'DRAFT' END "
                     "WHERE lifecycle_status IS NULL OR lifecycle_status = ''"
-                ))
-                conn.execute(text(
-                    "UPDATE exams SET needs_review = 1 WHERE needs_review IS NULL AND NOT EXISTS "
+                )
+                _safe_exec(
+                    f"UPDATE exams SET needs_review = {BOOL_TRUE} WHERE needs_review IS NULL AND NOT EXISTS "
                     "(SELECT 1 FROM exam_papers WHERE exam_papers.exam_id = exams.id)"
-                ))
+                )
 
             # Check marks table (Phase 6 entry_status, review_status, paper_id)
             if "marks" in table_names:
                 mk_cols = {c["name"] for c in inspector.get_columns("marks")}
                 new_mk_cols = [
-                    ("paper_id", "CHAR(36)"),
+                    ("paper_id", UUID_TYPE),
                     ("theory_marks", "FLOAT"),
                     ("practical_marks", "FLOAT"),
                     ("entry_status", "VARCHAR(20) DEFAULT 'ENTERED'"),
                     ("review_status", "VARCHAR(20) DEFAULT 'DRAFT'"),
                     ("remarks", "VARCHAR(255)"),
-                    ("updated_at", "DATETIME"),
+                    ("updated_at", DT_TYPE),
                 ]
                 for col_name, col_type in new_mk_cols:
                     if col_name not in mk_cols:
-                        conn.execute(text(f"ALTER TABLE marks ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to marks table.")
-                conn.execute(text("UPDATE marks SET entry_status = 'ENTERED' WHERE entry_status IS NULL"))
-                conn.execute(text(
+                        _safe_exec(f"ALTER TABLE marks ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to marks table.")
+                _safe_exec("UPDATE marks SET entry_status = 'ENTERED' WHERE entry_status IS NULL")
+                _safe_exec(
                     "UPDATE marks SET review_status = CASE WHEN EXISTS "
-                    "(SELECT 1 FROM exams WHERE exams.id = marks.exam_id AND exams.is_published = 1) "
+                    f"(SELECT 1 FROM exams WHERE exams.id = marks.exam_id AND exams.is_published = {BOOL_TRUE}) "
                     "THEN 'PUBLISHED' ELSE 'DRAFT' END WHERE review_status IS NULL"
-                ))
+                )
 
             # Check datesheets table (Phase 6 exam_id & source_file_path)
             if "datesheets" in table_names:
                 ds_cols = {c["name"] for c in inspector.get_columns("datesheets")}
-                for col_name, col_type in [("exam_id", "CHAR(36)"), ("source_file_path", "VARCHAR(500)")]:
+                for col_name, col_type in [("exam_id", UUID_TYPE), ("source_file_path", "VARCHAR(500)")]:
                     if col_name not in ds_cols:
-                        conn.execute(text(f"ALTER TABLE datesheets ADD COLUMN {col_name} {col_type}"))
-                        print(f"[DB Migration] Added {col_name} to datesheets table.")
+                        _safe_exec(f"ALTER TABLE datesheets ADD COLUMN {col_name} {col_type}", label=f"[DB Migration] Added {col_name} to datesheets table.")
 
             # Create high-performance compound indexes if not exist
             indexes_to_create = [
@@ -319,50 +318,53 @@ def run_migrations():
                 ("ix_marks_school_exam_paper", "CREATE INDEX IF NOT EXISTS ix_marks_school_exam_paper ON marks (school_id, exam_id, paper_id, entry_status)"),
             ]
             for tbl, col_def in [
-                ("parent_link_codes", "is_revoked BOOLEAN NOT NULL DEFAULT 0"),
+                ("parent_link_codes", f"is_revoked BOOLEAN NOT NULL DEFAULT {BOOL_FALSE}"),
                 ("parent_link_codes", "max_uses INTEGER NOT NULL DEFAULT 1"),
                 ("parent_link_codes", "use_count INTEGER NOT NULL DEFAULT 0"),
-                ("parent_link_codes", "expires_at DATETIME"),
-                ("parent_link_codes", "revoked_at DATETIME"),
+                ("parent_link_codes", f"expires_at {DT_TYPE}"),
+                ("parent_link_codes", f"revoked_at {DT_TYPE}"),
                 ("parent_student_links", "status VARCHAR(30) NOT NULL DEFAULT 'approved'"),
                 ("parent_student_links", "request_reason VARCHAR(400)"),
                 ("parent_student_links", "rejection_reason VARCHAR(400)"),
-                ("parent_student_links", "reviewed_by CHAR(32)"),
-                ("parent_student_links", "reviewed_at DATETIME"),
+                ("parent_student_links", f"reviewed_by {UUID_TYPE}"),
+                ("parent_student_links", f"reviewed_at {DT_TYPE}"),
                 ("fee_structures", "max_fine FLOAT"),
                 ("fee_structures", "fee_code VARCHAR(60)"),
                 ("fee_structures", "applicability_type VARCHAR(30) DEFAULT 'MANDATORY'"),
                 ("fee_structures", "target_section VARCHAR(20)"),
                 ("fee_structures", "service_group_identifier VARCHAR(100)"),
                 ("fee_structures", "billing_frequency VARCHAR(30) DEFAULT 'QUARTERLY'"),
-                ("fee_structures", "clear_fine_on_base_pay BOOLEAN DEFAULT 0"),
+                ("fee_structures", f"clear_fine_on_base_pay BOOLEAN DEFAULT {BOOL_FALSE}"),
                 ("fee_payments", "academic_year VARCHAR(20)"),
                 ("fee_payments", "fine_waiver FLOAT DEFAULT 0.0"),
                 ("fee_payments", "waiver_reason TEXT"),
-                ("fee_payments", "waived_by VARCHAR(150)"),
-                ("fee_payments", "waived_at DATETIME"),
+                ("fee_payments", f"waived_by {UUID_TYPE}"),
+                ("fee_payments", f"waived_at {DT_TYPE}"),
             ]:
                 col_name = col_def.split()[0]
                 try:
-                    from sqlalchemy import inspect as sa_inspect
-                    existing_cols = {c["name"] for c in sa_inspect(conn).get_columns(tbl)}
-                    if col_name not in existing_cols:
-                        conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_def}"))
-                except Exception:
-                    pass
+                    with conn.begin_nested():
+                        from sqlalchemy import inspect as sa_inspect
+                        existing_cols = {c["name"] for c in sa_inspect(conn).get_columns(tbl)}
+                        if col_name not in existing_cols:
+                            conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col_def}"))
+                except Exception as col_ex:
+                    print(f"[DB Migration] Column notice {tbl}.{col_name}: {col_ex}")
             for idx_name, idx_sql in indexes_to_create:
                 try:
-                    conn.execute(text(idx_sql))
-                    print(f"[DB Index] Verified index {idx_name}.")
+                    with conn.begin_nested():
+                        conn.execute(text(idx_sql))
+                        print(f"[DB Index] Verified index {idx_name}.")
                 except Exception as ex:
                     print(f"[DB Index] Notice for {idx_name}: {ex}")
 
             # Sync applicability_type for any legacy optional fee_structures whose column defaulted to MANDATORY
             try:
-                conn.execute(text(
-                    "UPDATE fee_structures SET applicability_type = 'OPTIONAL_SERVICE' "
-                    "WHERE is_optional = 1 AND (applicability_type IS NULL OR UPPER(applicability_type) = 'MANDATORY')"
-                ))
+                with conn.begin_nested():
+                    conn.execute(text(
+                        "UPDATE fee_structures SET applicability_type = 'OPTIONAL_SERVICE' "
+                        f"WHERE is_optional = {BOOL_TRUE} AND (applicability_type IS NULL OR UPPER(applicability_type) = 'MANDATORY')"
+                    ))
             except Exception:
                 pass
 
@@ -421,8 +423,28 @@ def recover_imported_faculty_records():
 
 def init_db():
     """Create all tables if they don't exist and run incremental column migrations."""
-    Base.metadata.create_all(bind=engine)
-    run_migrations()
-    recover_imported_faculty_records()
-    print("[DB] All tables created/verified.")
+    from core.config import settings
+    lock_conn = None
+    is_tx_pooler = ":6543" in (settings.DATABASE_URL or "") or "pgbouncer=true" in (settings.DATABASE_URL or "").lower()
+    try:
+        if engine.dialect.name == "postgresql" and not is_tx_pooler:
+            lock_conn = engine.connect()
+            got_lock = lock_conn.execute(text("SELECT pg_try_advisory_lock(78451209)")).scalar()
+            if not got_lock:
+                print("[DB] Another worker is running init_db(); skipping.")
+                return
+        try:
+            Base.metadata.create_all(bind=engine)
+        except Exception as ce:
+            print(f"[DB] Concurrent create_all notice: {ce}")
+        run_migrations()
+        recover_imported_faculty_records()
+        print("[DB] All tables created/verified.")
+    finally:
+        if lock_conn is not None:
+            try:
+                lock_conn.execute(text("SELECT pg_advisory_unlock(78451209)"))
+            except Exception:
+                pass
+            lock_conn.close()
 

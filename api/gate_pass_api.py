@@ -461,8 +461,9 @@ def get_admin_gate_pass_queue(
 
     total = query.count()
     if page is not None:
-        eff_limit = limit or 25
-        offset = (page - 1) * eff_limit
+        eff_page = max(1, page)
+        eff_limit = max(1, limit or 25)
+        offset = (eff_page - 1) * eff_limit
         passes = query.order_by(desc(GatePassDB.created_at)).offset(offset).limit(eff_limit).all()
     else:
         passes = query.order_by(desc(GatePassDB.created_at)).all()
@@ -538,6 +539,15 @@ def approve_gate_pass(
     gp = db.query(GatePassDB).filter(GatePassDB.id == pass_id, GatePassDB.school_id == user.school_id).first()
     if not gp:
         raise HTTPException(status_code=404, detail="Gate pass not found")
+    if (user.role or "").strip().lower() == "parent" and str(gp.parent_user_id) != str(user.id):
+        linked = db.query(ParentStudentDB).filter(
+            ParentStudentDB.parent_user_id == user.id,
+            ParentStudentDB.student_id == gp.student_id,
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
+        ).first()
+        if not linked:
+            raise HTTPException(status_code=403, detail="Access denied for this gate pass")
     _verify_class_teacher_gate_pass_access(db, user, gp)
     if gp.status != "requested":
         raise HTTPException(status_code=400, detail=f"Cannot approve pass with status '{gp.status}'")
@@ -614,6 +624,15 @@ def reject_gate_pass(
     gp = db.query(GatePassDB).filter(GatePassDB.id == pass_id, GatePassDB.school_id == user.school_id).first()
     if not gp:
         raise HTTPException(status_code=404, detail="Gate pass not found")
+    if (user.role or "").strip().lower() == "parent" and str(gp.parent_user_id) != str(user.id):
+        linked = db.query(ParentStudentDB).filter(
+            ParentStudentDB.parent_user_id == user.id,
+            ParentStudentDB.student_id == gp.student_id,
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
+        ).first()
+        if not linked:
+            raise HTTPException(status_code=403, detail="Access denied for this gate pass")
     _verify_class_teacher_gate_pass_access(db, user, gp)
 
     old_status = gp.status
@@ -740,6 +759,15 @@ def scan_out(
     gp = db.query(GatePassDB).filter(GatePassDB.id == pass_id, GatePassDB.school_id == user.school_id).first()
     if not gp:
         raise HTTPException(status_code=404, detail="Gate pass not found")
+    if (user.role or "").strip().lower() == "parent" and str(gp.parent_user_id) != str(user.id):
+        linked = db.query(ParentStudentDB).filter(
+            ParentStudentDB.parent_user_id == user.id,
+            ParentStudentDB.student_id == gp.student_id,
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
+        ).first()
+        if not linked:
+            raise HTTPException(status_code=403, detail="Access denied for this gate pass")
     if gp.status != "approved":
         raise HTTPException(status_code=400, detail=f"Cannot scan out: pass status is '{gp.status}'. Must be 'approved'.")
 
@@ -793,6 +821,15 @@ def scan_in(
     gp = db.query(GatePassDB).filter(GatePassDB.id == pass_id, GatePassDB.school_id == user.school_id).first()
     if not gp:
         raise HTTPException(status_code=404, detail="Gate pass not found")
+    if (user.role or "").strip().lower() == "parent" and str(gp.parent_user_id) != str(user.id):
+        linked = db.query(ParentStudentDB).filter(
+            ParentStudentDB.parent_user_id == user.id,
+            ParentStudentDB.student_id == gp.student_id,
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
+        ).first()
+        if not linked:
+            raise HTTPException(status_code=403, detail="Access denied for this gate pass")
     if gp.status != "out":
         raise HTTPException(status_code=400, detail=f"Cannot scan in: pass status is '{gp.status}'. Must be 'out'.")
 
@@ -862,6 +899,15 @@ def get_single_gate_pass(
     gp = db.query(GatePassDB).filter(GatePassDB.id == pass_id, GatePassDB.school_id == user.school_id).first()
     if not gp:
         raise HTTPException(status_code=404, detail="Gate pass not found")
+    if (user.role or "").strip().lower() == "parent" and str(gp.parent_user_id) != str(user.id):
+        linked = db.query(ParentStudentDB).filter(
+            ParentStudentDB.parent_user_id == user.id,
+            ParentStudentDB.student_id == gp.student_id,
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
+        ).first()
+        if not linked:
+            raise HTTPException(status_code=403, detail="Access denied for this gate pass")
 
     student = gp.student
     parent = gp.parent

@@ -13,7 +13,7 @@ from db.session import get_db
 from models.school import SchoolDB
 from models.user_db import UserDB
 from auth.auth_service import hash_password, create_access_token
-from auth.dependencies import require_role
+from auth.dependencies import require_role, get_current_user_optional
 
 router = APIRouter(prefix="/schools", tags=["Schools"])
 
@@ -263,55 +263,71 @@ def search_schools(q: Optional[str] = None, query: Optional[str] = None, db: Ses
 
 # ── List All Active Schools ────────────────
 @router.get("/all", summary="List all registered active schools")
-def list_all_schools(db: Session = Depends(get_db)):
+def list_all_schools(
+    user: Optional[UserDB] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
     schools = db.query(SchoolDB).filter(SchoolDB.is_active == True).order_by(SchoolDB.name.asc()).all()
-    return [
-        {
+    is_authed = user is not None
+    res = []
+    for s in schools:
+        item = {
             "id": str(s.id),
             "code": s.code,
             "name": s.name,
             "board": s.board,
-            "affiliation_no": s.affiliation_no,
-            "principal_name": s.principal_name,
-            "website": s.website,
             "academic_year": s.academic_year or "2025-26",
             "city": s.city,
             "state": s.state,
-            "address": s.address,
-            "phone": s.phone,
-            "email": s.email,
             "logo_url": s.logo_url,
         }
-        for s in schools
-    ]
+        if is_authed:
+            item.update({
+                "affiliation_no": s.affiliation_no,
+                "principal_name": s.principal_name,
+                "website": s.website,
+                "address": s.address,
+                "phone": s.phone,
+                "email": s.email,
+            })
+        res.append(item)
+    return res
 
 
 # ── Get School Details ────────────────────
 @router.get("/{school_id}", summary="Get school details")
-def get_school(school_id: str, db: Session = Depends(get_db)):
+def get_school(
+    school_id: str,
+    user: Optional[UserDB] = Depends(get_current_user_optional),
+    db: Session = Depends(get_db),
+):
     school = db.query(SchoolDB).filter(SchoolDB.id == school_id, SchoolDB.is_active == True).first()
     if not school:
         raise HTTPException(status_code=404, detail="School not found")
 
-    return {
+    item = {
         "id": str(school.id),
         "code": school.code,
         "name": school.name,
         "board": school.board,
-        "affiliation_no": school.affiliation_no,
-        "principal_name": school.principal_name,
-        "website": school.website,
         "academic_year": school.academic_year or "2025-26",
-        "address": school.address,
         "city": school.city,
         "state": school.state,
-        "phone": school.phone,
-        "email": school.email,
         "logo_url": school.logo_url,
-        "stamp_url": getattr(school, "stamp_url", None),
-        "signature_url": getattr(school, "signature_url", None),
         "is_active": school.is_active,
     }
+    if user is not None and ((user.role or "").strip().lower() == "superadmin" or str(user.school_id or "") == str(school.id)):
+        item.update({
+            "affiliation_no": school.affiliation_no,
+            "principal_name": school.principal_name,
+            "website": school.website,
+            "address": school.address,
+            "phone": school.phone,
+            "email": school.email,
+            "stamp_url": getattr(school, "stamp_url", None),
+            "signature_url": getattr(school, "signature_url", None),
+        })
+    return item
 
 
 # ── Update School Details ─────────────────

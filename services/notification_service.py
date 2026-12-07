@@ -385,6 +385,7 @@ def dispatch_multi_channel_notification(
     payload: Optional[Dict[str, Any]] = None,
     override_whatsapp: bool = False,
     override_email: bool = False,
+    override_push: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Dispatches notification across channels while strictly honoring parent/user channel opt-in permissions.
@@ -400,8 +401,8 @@ def dispatch_multi_channel_notification(
     # Target destinations
     dest_phone = phone or (user.phone if user else None)
     dest_email = email or (user.email if user else None)
-    allow_wa = override_whatsapp or (getattr(user, "allow_whatsapp", True) if user else True)
-    allow_em = override_email or (getattr(user, "allow_email", True) if user else True)
+    allow_wa = bool(override_whatsapp and (getattr(user, "allow_whatsapp", True) if user else True))
+    allow_em = bool(override_email and (getattr(user, "allow_email", True) if user else True))
     fcm_token = getattr(user, "fcm_token", None) if user else None
 
     dispatch_report = {
@@ -457,7 +458,8 @@ def dispatch_multi_channel_notification(
         dispatch_report["email_skipped_reason"] = "No email address available"
 
     # 4. FCM Mobile Push
-    if fcm_token:
+    allow_push = True if override_push is None else bool(override_push)
+    if fcm_token and allow_push:
         push_ok = send_push_notification(
             fcm_token=fcm_token,
             title=title,
@@ -537,7 +539,7 @@ def notify_class_parents(
     try:
         query = db.query(StudentDB).filter(
             StudentDB.school_id == school_id,
-            StudentDB.current_class == class_name
+            StudentDB.grade == class_name
         )
         if section:
             query = query.filter(StudentDB.section == section)

@@ -317,16 +317,17 @@ def select_starter_plan(
         sub.max_students = PLAN_QUOTAS["starter"]["max_students"]
         sub.max_staff = PLAN_QUOTAS["starter"]["max_staff"]
         sub.features = PLAN_FEATURES["starter"]
-        sub.is_active = True
-        sub.is_trial = True
-        sub.trial_ends_at = trial_ends
-        sub.expires_at = trial_ends
+        # Do not reset trial_ends_at / expires_at if a subscription record already exists
+        if sub.is_trial and not sub.trial_ends_at:
+            sub.trial_ends_at = trial_ends
+            sub.expires_at = trial_ends
 
     if school:
         school.subscription_plan = "starter"
         school.max_students = PLAN_QUOTAS["starter"]["max_students"]
         school.max_teachers = PLAN_QUOTAS["starter"]["max_staff"]
-        school.trial_ends_at = trial_ends
+        if not school.trial_ends_at:
+            school.trial_ends_at = trial_ends
 
     db.commit()
     db.refresh(sub)

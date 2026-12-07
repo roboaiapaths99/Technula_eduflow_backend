@@ -98,7 +98,7 @@ def update_calendar_event(
     if not e:
         raise HTTPException(status_code=404, detail="Event not found")
 
-    if user.role != "SuperAdmin" and str(e.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(e.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
 
     if "title" in payload and payload["title"]:
@@ -124,7 +124,7 @@ def delete_calendar_event(
     if not e:
         raise HTTPException(status_code=404, detail="Event not found")
 
-    if user.role != "SuperAdmin" and str(e.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(e.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
 
     db.delete(e)

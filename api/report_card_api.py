@@ -4,10 +4,14 @@ SECURED: All endpoints require auth and derive school_id from JWT user context.
 """
 from __future__ import annotations
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Response
+import hmac
+import hashlib
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from fastapi.responses import HTMLResponse
 from sqlalchemy.orm import Session
 from sqlalchemy import func
+
+from core.config import settings
 
 from db.session import get_db
 from models.student_db import StudentDB
@@ -35,20 +39,49 @@ def _get_effective_school_id(user: UserDB, school_id_override: Optional[str] = N
     return str(user.school_id)
 
 
-def _verify_student_access(user: Optional[UserDB], student: StudentDB, db: Session):
+def sign_report_sig(student_id: str, exam_id: str) -> str:
+    return hmac.new(
+        settings.JWT_SECRET_KEY.encode(),
+        f"report:{student_id}:{exam_id}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:24]
+
+
+def _verify_report_sig(student_id: str, exam_id: str, sig: Optional[str]) -> bool:
+    if not sig:
+        return False
+    expected = sign_report_sig(student_id, exam_id)
+    return hmac.compare_digest(sig, expected)
+
+
+def _verify_student_access(
+    user: Optional[UserDB],
+    student: StudentDB,
+    db: Session,
+    sig: Optional[str] = None,
+    sig_exam_id: Optional[str] = None,
+):
     if user is None:
-        # Direct link / mobile webview fallback: allow accessing report card/letter by direct student UUID
+        if sig and sig_exam_id is not None and _verify_report_sig(str(student.id), str(sig_exam_id), sig):
+            return
+        raise HTTPException(status_code=401, detail="Authentication or valid verification signature required")
+
+    if (user.role or "").strip().lower() == "superadmin":
         return
 
-    if (user.role or "").strip() == "SuperAdmin":
-        return
-
-    if (user.role or "").strip().lower() in ["parent", "student"]:
+    role_lower = (user.role or "").strip().lower()
+    if role_lower in ["parent", "student"]:
         link = db.query(ParentStudentDB).filter(
             ParentStudentDB.parent_user_id == user.id,
             ParentStudentDB.student_id == student.id,
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
         ).first()
-        if not link and user.school_id and str(student.school_id) != str(user.school_id):
+        is_self_student = role_lower == "student" and (
+            getattr(student, "user_id", None) == user.id
+            or (user.email and getattr(student, "email", None) and user.email.lower() == student.email.lower())
+        )
+        if not link and not is_self_student:
             raise HTTPException(status_code=403, detail="Access denied: You are not authorized for this student")
         return
 
@@ -56,7 +89,6 @@ def _verify_student_access(user: Optional[UserDB], student: StudentDB, db: Sessi
     if str(student.school_id) != target_school_id:
         raise HTTPException(status_code=403, detail="Access denied: Student belongs to another school")
 
-    role_lower = (user.role or "").strip().lower()
     if role_lower in {"teacher", "classteacher", "subjectteacher", "staff", "head_teacher"}:
         assigned = (
             db.query(TeacherAssignmentDB)
@@ -76,6 +108,7 @@ def _verify_student_access(user: Optional[UserDB], student: StudentDB, db: Sessi
 def get_report_card_data(
     student_id: str,
     exam_id: str,
+    sig: Optional[str] = Query(None),
     current_user: Optional[UserDB] = Depends(get_current_user_optional),
     db: Session = Depends(get_db)
 ):
@@ -84,7 +117,7 @@ def get_report_card_data(
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
 
-    _verify_student_access(current_user, student, db)
+    _verify_student_access(current_user, student, db, sig=sig, sig_exam_id=exam_id)
 
     role_lower = (getattr(current_user, "role", "") or "").strip().lower()
     is_parent_or_student = role_lower in {"parent", "student"}
@@ -254,6 +287,8 @@ def get_report_card_data(
             "strengths": feedback.strengths if feedback else None,
             "needs_work": feedback.needs_work if feedback else None,
         },
+        "report_sig": sign_report_sig(str(student.id), str(exam_id)),
+        "progress_sig": sign_report_sig(str(student.id), "progress"),
         "ai_summary": (
             f"{student.name} demonstrated an overall score of {overall_pct}% across {len(marks_list)} evaluated subjects."
             if marks_list else
@@ -266,10 +301,11 @@ def get_report_card_data(
 def view_html_report_card(
     student_id: str,
     exam_id: str,
+    sig: Optional[str] = Query(None),
     current_user: Optional[UserDB] = Depends(get_current_user_optional),
     db: Session = Depends(get_db)
 ):
-    data = get_report_card_data(student_id=student_id, exam_id=exam_id, current_user=current_user, db=db)
+    data = get_report_card_data(student_id=student_id, exam_id=exam_id, sig=sig, current_user=current_user, db=db)
     html = generate_html_report_card(data)
     return HTMLResponse(content=html, status_code=200)
 
@@ -278,6 +314,7 @@ def view_html_report_card(
 def view_html_progress_letter(
     student_id: str,
     exam_id: Optional[str] = None,
+    sig: Optional[str] = Query(None),
     current_user: Optional[UserDB] = Depends(get_current_user_optional),
     db: Session = Depends(get_db),
 ):
@@ -285,7 +322,7 @@ def view_html_progress_letter(
     if not student:
         raise HTTPException(status_code=404, detail="Student not found")
 
-    _verify_student_access(current_user, student, db)
+    _verify_student_access(current_user, student, db, sig=sig, sig_exam_id="progress")
 
     if not exam_id:
         exam = (
@@ -296,7 +333,8 @@ def view_html_progress_letter(
         )
         exam_id = str(exam.id) if exam else "latest"
 
-    data = get_report_card_data(student_id=student_id, exam_id=exam_id, current_user=current_user, db=db)
+    effective_sig = sign_report_sig(str(student.id), str(exam_id)) if current_user is None else sig
+    data = get_report_card_data(student_id=student_id, exam_id=exam_id, sig=effective_sig, current_user=current_user, db=db)
     html = generate_html_progress_letter(data)
     return HTMLResponse(content=html, status_code=200)
 

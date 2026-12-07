@@ -11,6 +11,7 @@ import uuid
 from datetime import datetime, timezone, timedelta
 from sqlalchemy import Column, String, Boolean, DateTime, Integer, Float, JSON, ForeignKey
 from sqlalchemy.orm import relationship
+from sqlalchemy.dialects.postgresql import JSONB
 from db.base import Base, GUID
 
 
@@ -92,7 +93,7 @@ class SubscriptionPlanDB(Base):
 
     max_students = Column(Integer, default=100, nullable=False)
     max_staff = Column(Integer, default=5, nullable=False)
-    features = Column(JSON, default=list)  # list of enabled feature keys
+    features = Column(JSON().with_variant(JSONB(), "postgresql"), default=list)  # list of enabled feature keys
 
     is_active = Column(Boolean, default=True, nullable=False)
     is_trial = Column(Boolean, default=True, nullable=False)

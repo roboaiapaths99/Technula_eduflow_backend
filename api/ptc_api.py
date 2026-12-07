@@ -208,8 +208,9 @@ def book_ptc_slot(
     if not slot:
         raise HTTPException(status_code=404, detail="Slot not found")
 
-    if slot.is_booked:
-        raise HTTPException(status_code=409, detail="This slot has already been booked by another parent. Please choose another slot.")
+    ev = db.query(PTCEventDB).filter(PTCEventDB.id == slot.event_id).first()
+    if not ev or ((current_user.role or "").strip().lower() != "superadmin" and str(ev.school_id) != str(student.school_id)):
+        raise HTTPException(status_code=403, detail="Access denied: slot belongs to another school")
 
     existing = db.query(PTCBookingDB).filter(
         PTCBookingDB.event_id == slot.event_id,
@@ -219,7 +220,13 @@ def book_ptc_slot(
     if existing:
         raise HTTPException(status_code=400, detail="You already have a confirmed slot for this conference.")
 
-    slot.is_booked = True
+    updated_rows = (
+        db.query(PTCSlotDB)
+        .filter(PTCSlotDB.id == slot_id, PTCSlotDB.is_booked == False)
+        .update({"is_booked": True}, synchronize_session=False)
+    )
+    if updated_rows == 0:
+        raise HTTPException(status_code=409, detail="This slot has already been booked by another parent. Please choose another slot.")
 
     booking = PTCBookingDB(
         slot_id=slot_id,
@@ -315,8 +322,14 @@ def cancel_ptc_booking(
     if not booking:
         raise HTTPException(status_code=404, detail="Booking not found")
 
-    # Only booking owner or school admin can cancel
-    if (current_user.role or "").lower() != "admin" and booking.parent_user_id != current_user.id:
+    ev = db.query(PTCEventDB).filter(PTCEventDB.id == booking.event_id).first()
+    role_lower = (current_user.role or "").strip().lower()
+    is_same_school_admin = (
+        role_lower in {"admin", "principal", "vice_principal", "vice-principal", "schooladmin", "director"}
+        and ev is not None
+        and str(ev.school_id) == str(current_user.school_id)
+    )
+    if role_lower != "superadmin" and not is_same_school_admin and booking.parent_user_id != current_user.id:
         raise HTTPException(status_code=403, detail="Forbidden")
 
     booking.status = "CANCELLED"

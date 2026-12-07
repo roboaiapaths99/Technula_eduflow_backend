@@ -29,13 +29,15 @@ def _enforce_student_access(user, student, db: Session):
             .filter(
                 ParentStudentDB.parent_user_id == user.id,
                 ParentStudentDB.student_id == student.id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
             )
             .first()
         )
         if not ok:
             raise HTTPException(status_code=403, detail="Forbidden")
 
-    if role == "teacher":
+    if role in {"teacher", "classteacher", "subjectteacher", "staff", "head_teacher"}:
         ok = (
             db.query(TeacherAssignmentDB)
             .filter(

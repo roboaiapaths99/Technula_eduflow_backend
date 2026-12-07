@@ -93,7 +93,7 @@ def _enforce_teacher_assignment(user, student: StudentDB, db: Session):
             raise HTTPException(status_code=403, detail="Access denied for this student")
         return
 
-    if role == "teacher":
+    if role in {"teacher", "classteacher", "subjectteacher", "staff", "head_teacher"}:
         ok = (
             db.query(TeacherAssignmentDB)
             .filter(
@@ -122,58 +122,44 @@ def upsert_teacher_feedback(
 
     _enforce_teacher_assignment(user, student, db)
 
-    role = (getattr(user, "role", "") or "").lower()
-    teacher_id = user.id if role == "teacher" else None
+    role = (getattr(user, "role", "") or "").strip().lower()
+    teacher_id = user.id if role in {"teacher", "classteacher", "subjectteacher", "staff", "head_teacher"} else None
 
-    # ✅ First try teacher-specific row
     row = (
         db.query(TeacherFeedback)
         .filter(
             TeacherFeedback.student_id == payload.student_id,
             TeacherFeedback.exam_id == payload.exam_id,
-            TeacherFeedback.teacher_user_id == teacher_id,
         )
         .first()
     )
 
-    # ✅ Backward-compatible: if not found, try legacy row (teacher_user_id IS NULL)
-    if row is None and teacher_id is not None:
-        row = (
-            db.query(TeacherFeedback)
-            .filter(
-                TeacherFeedback.student_id == payload.student_id,
-                TeacherFeedback.exam_id == payload.exam_id,
-                TeacherFeedback.teacher_user_id.is_(None),
-            )
-            .first()
-        )
-        # If legacy row exists, "claim" it for this teacher
-        if row is not None:
-            row.teacher_user_id = teacher_id
-
     if row is None:
         row = TeacherFeedback(
-            teacher_user_id=teacher_id,
+            school_id=student.school_id,
+            teacher_id=teacher_id,
             student_id=payload.student_id,
             exam_id=payload.exam_id,
-            remark=payload.remark.strip(),
-            note=(payload.note or "").strip() or None,
+            feedback=payload.remark.strip(),
+            strengths=(payload.note or "").strip() or None,
         )
         db.add(row)
     else:
-        row.remark = payload.remark.strip()
-        row.note = (payload.note or "").strip() or None
+        if teacher_id is not None:
+            row.teacher_id = teacher_id
+        row.feedback = payload.remark.strip()
+        row.strengths = (payload.note or "").strip() or None
 
     db.commit()
     db.refresh(row)
 
     return {
         "item": {
-            "teacher_user_id": row.teacher_user_id,
-            "student_id": row.student_id,
-            "exam_id": row.exam_id,
-            "remark": row.remark,
-            "note": row.note,
+            "teacher_user_id": str(row.teacher_id) if row.teacher_id else None,
+            "student_id": str(row.student_id),
+            "exam_id": str(row.exam_id),
+            "remark": row.feedback,
+            "note": row.strengths,
         }
     }
 
@@ -191,46 +177,20 @@ def read_teacher_feedback(
 
     _enforce_teacher_assignment(user, student, db)
 
-    role = (getattr(user, "role", "") or "").lower()
-    teacher_id = user.id if role == "teacher" else None
-
-    # ✅ Teacher sees their feedback; fallback to legacy feedback if needed
-    if teacher_id is not None:
-        row = (
-            db.query(TeacherFeedback)
-            .filter(
-                TeacherFeedback.student_id == student_id,
-                TeacherFeedback.exam_id == exam_id,
-                or_(
-                    TeacherFeedback.teacher_user_id == teacher_id,
-                    TeacherFeedback.teacher_user_id.is_(None),
-                ),
-            )
-            # prefer teacher-specific if both exist
-            .order_by(TeacherFeedback.teacher_user_id.desc())
-            .first()
+    row = (
+        db.query(TeacherFeedback)
+        .filter(
+            TeacherFeedback.student_id == student_id,
+            TeacherFeedback.exam_id == exam_id,
         )
-    else:
-        # Admin view: show any (prefer non-null)
-        row = (
-            db.query(TeacherFeedback)
-            .filter(
-                TeacherFeedback.student_id == student_id,
-                TeacherFeedback.exam_id == exam_id,
-            )
-            .order_by(TeacherFeedback.teacher_user_id.desc())
-            .first()
-        )
-
-    if not row:
-        return {"item": None}
-
+        .first()
+    )
     return {
         "item": {
-            "teacher_user_id": getattr(row, "teacher_user_id", None),
-            "student_id": row.student_id,
-            "exam_id": row.exam_id,
-            "remark": row.remark,
-            "note": row.note,
-        }
+            "teacher_user_id": str(row.teacher_id) if row.teacher_id else None,
+            "student_id": str(row.student_id),
+            "exam_id": str(row.exam_id),
+            "remark": row.feedback,
+            "note": row.strengths,
+        } if row else None
     }

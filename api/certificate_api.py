@@ -332,7 +332,8 @@ def get_student_certificates(
         link = db.query(ParentStudentDB).filter(
             ParentStudentDB.parent_user_id == current_user.id,
             ParentStudentDB.student_id == student_id,
-            ParentStudentDB.is_verified == True
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
         ).first()
         if not link:
             raise HTTPException(status_code=403, detail="Access denied")
@@ -341,6 +342,15 @@ def get_student_certificates(
         CertificateRequestDB.student_id == student_id,
         CertificateRequestDB.school_id == target_school_id
     ).order_by(desc(CertificateRequestDB.created_at)).all()
+
+    def _cert_sig(cert_no: Optional[str]) -> Optional[str]:
+        if not cert_no:
+            return None
+        return hmac.new(
+            settings.JWT_SECRET_KEY.encode(),
+            f"cert:{target_school_id}:{cert_no}".encode(),
+            hashlib.sha256,
+        ).hexdigest()[:24]
 
     return [
         {
@@ -352,6 +362,7 @@ def get_student_certificates(
             "purpose_reason": r.purpose_reason,
             "rejection_reason": r.rejection_reason,
             "certificate_number": r.certificate_number,
+            "view_sig": _cert_sig(r.certificate_number) if r.status == "APPROVED" else None,
             "qr_verification_token": r.qr_verification_token,
             "view_url": f"/certificates/view/{r.certificate_number}/html" if r.certificate_number else None,
             "applied_date": r.created_at.strftime("%b %d, %Y") if r.created_at else "",

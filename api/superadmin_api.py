@@ -80,8 +80,9 @@ def list_all_schools(
 
     total = query.count()
     if page is not None:
-        eff_limit = limit or 20
-        offset = (page - 1) * eff_limit
+        eff_page = max(1, page)
+        eff_limit = max(1, limit or 20)
+        offset = (eff_page - 1) * eff_limit
         schools = query.order_by(SchoolDB.created_at.desc()).offset(offset).limit(eff_limit).all()
     else:
         schools = query.order_by(SchoolDB.created_at.desc()).all()
@@ -514,8 +515,9 @@ def list_audit_logs(
 
     total = query.count()
     if page is not None:
-        eff_limit = limit or 50
-        offset = (page - 1) * eff_limit
+        eff_page = max(1, page)
+        eff_limit = max(1, limit or 50)
+        offset = (eff_page - 1) * eff_limit
         logs = query.order_by(AuditLogDB.created_at.desc()).offset(offset).limit(eff_limit).all()
     else:
         logs = query.order_by(AuditLogDB.created_at.desc()).limit(limit).all()

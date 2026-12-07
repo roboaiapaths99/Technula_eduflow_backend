@@ -13,20 +13,12 @@ from fastapi import Depends, HTTPException, Query
 from fastapi.security import OAuth2PasswordBearer
 from jose import jwt, JWTError
 
-from db.session import SessionLocal
+from db.session import get_db
 from core.config import settings
 from models.user_db import UserDB
 from auth.auth_service import compute_password_version
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
-
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
 
 
 def get_current_user_optional(

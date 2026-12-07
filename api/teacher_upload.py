@@ -149,9 +149,9 @@ def _ensure_teacher_feedback_schema(db: Session) -> None:
         _TF_SCHEMA_READY = True
 
 
-def _resolve_exam_id(db: Session, exam_name: str, exam_date_iso: str) -> int | None:
+def _resolve_exam_id(db: Session, exam_name: str, exam_date_iso: str, school_id: Optional[str] = None) -> str | None:
     """
-    Resolve exam_id from SQLite exams table using (exam_name, exam_date).
+    Resolve exam_id from exams table using (name, date, school_id).
     Returns None if not found.
     """
     exam_name = (exam_name or "").strip()
@@ -159,12 +159,12 @@ def _resolve_exam_id(db: Session, exam_name: str, exam_date_iso: str) -> int | N
     if not exam_name or not exam_date_iso:
         return None
     try:
-        # exams table schema: id, exam_name, exam_date, max_score
-        row = db.execute(
-            text("SELECT id FROM exams WHERE exam_name = :nm AND exam_date = :dt ORDER BY id DESC LIMIT 1"),
-            {"nm": exam_name, "dt": exam_date_iso},
-        ).fetchone()
-        return int(row[0]) if row else None
+        from models.exam import Exam
+        q = db.query(Exam.id).filter(Exam.name == exam_name, Exam.date == exam_date_iso)
+        if school_id:
+            q = q.filter(Exam.school_id == school_id)
+        row = q.order_by(Exam.created_at.desc()).first()
+        return str(row[0]) if row else None
     except Exception:
         return None
 
@@ -228,10 +228,10 @@ def _make_template_csv(school_id: Optional[str] = None) -> str:
 
 
 def _enforce_teacher_assigned_to_class(user, grade: str, section: str, db: Session) -> None:
-    role = (getattr(user, "role", "") or "").lower()
-    if role == "admin":
+    role = (getattr(user, "role", "") or "").strip().lower()
+    if role in {"superadmin", "admin", "principal", "vice_principal", "vice-principal", "schooladmin", "director"}:
         return
-    if role != "teacher":
+    if role not in {"teacher", "classteacher", "subjectteacher", "staff", "head_teacher"}:
         return
 
     ok = (
@@ -405,8 +405,8 @@ async def upload_marks_csv(
         if errors:
             raise HTTPException(status_code=400, detail={"message": "Validation failed", "errors": errors})
 
-        role = (getattr(user, "role", "") or "").lower()
-        if role == "teacher":
+        role = (getattr(user, "role", "") or "").strip().lower()
+        if role in {"teacher", "classteacher", "subjectteacher", "staff", "head_teacher"}:
             uniq_adm = sorted(set(seen_adm))
             if not uniq_adm:
                 raise HTTPException(status_code=400, detail="No valid rows to upload")
@@ -470,8 +470,8 @@ def class_marks(
     grade: str,
     section: str,
     exam_name: str,
-    exam_id: int | None = Query(None),
-    examId: int | None = Query(None),
+    exam_id: str | None = Query(None),
+    examId: str | None = Query(None),
     user=Depends(require_role(["Teacher", "Admin"])),
 ) -> Dict[str, Any]:
     db = _db()

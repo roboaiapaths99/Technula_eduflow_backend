@@ -55,7 +55,11 @@ def run_daily_birthday_wishes():
                     continue
 
                 # Find linked parent user
-                link = db.query(ParentStudentDB).filter(ParentStudentDB.student_id == s.id).first()
+                link = db.query(ParentStudentDB).filter(
+                    ParentStudentDB.student_id == s.id,
+                    ParentStudentDB.is_verified == True,
+                    ParentStudentDB.status == "approved",
+                ).first()
                 parent_user_id = link.parent_user_id if link else None
                 phone = (link.parent.phone if link and link.parent else None) or s.father_phone or s.mother_phone
                 email = (link.parent.email if link and link.parent else None)

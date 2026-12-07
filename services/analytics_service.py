@@ -19,10 +19,11 @@ from models.subject import Subject
 # ──────────────────────────────────────────
 @dataclass
 class Student:
-    id: int
+    id: Any
     name: str
     grade: str
     section: str
+    school_id: Optional[str] = None
 
     def dict(self) -> Dict[str, Any]:
         return {
@@ -30,6 +31,7 @@ class Student:
             "name": self.name,
             "grade": self.grade,
             "section": self.section,
+            "school_id": self.school_id,
         }
 
 
@@ -38,7 +40,13 @@ def _db() -> Session:
 
 
 def _to_student(s: StudentDB) -> Student:
-    return Student(id=s.id, name=s.name, grade=s.grade, section=s.section)
+    return Student(
+        id=s.id,
+        name=s.name,
+        grade=s.grade,
+        section=s.section,
+        school_id=str(s.school_id) if getattr(s, "school_id", None) else None,
+    )
 
 
 def _subject_names(db: Session) -> List[str]:
@@ -79,7 +87,7 @@ def get_admission_no(student_id: int) -> str:
     db = _db()
     try:
         s = db.query(StudentDB).filter(StudentDB.id == student_id).first()
-        return (s.admission_no if s and s.admission_no else f"DEMO-{student_id:03d}")
+        return (s.admission_no if s and s.admission_no else f"DEMO-{student_id}")
     finally:
         db.close()
 
@@ -112,7 +120,7 @@ def get_student_assessments(student_id: int) -> list[Assessment]:
             .join(Exam, Mark.exam_id == Exam.id)
             .join(Subject, Mark.subject_id == Subject.id)
             .filter(Mark.student_id == student_id)
-            .order_by(Exam.exam_date.asc(), Exam.id.asc(), Subject.name.asc(), Mark.id.asc())
+            .order_by(Exam.date.asc(), Exam.id.asc(), Subject.name.asc(), Mark.id.asc())
             .all()
         )
 
@@ -123,8 +131,8 @@ def get_student_assessments(student_id: int) -> list[Assessment]:
                     id=m.id,
                     student_id=student_id,
                     subject=sub.name,
-                    exam_name=e.exam_name,
-                    exam_date=e.exam_date,
+                    exam_name=e.name,
+                    exam_date=e.date,
                     score=float(m.marks_obtained),
                     max_score=float(m.max_marks),
                     percentage=round((float(m.marks_obtained) / float(m.max_marks)) * 100, 1) if m.max_marks else 0.0,
@@ -235,10 +243,10 @@ def compute_dashboard(student_id: int) -> Dict[str, Any]:
 # ──────────────────────────────────────────
 def _latest_exam_date_for_class(db: Session, student_ids: List[int], exam_name: str) -> date | None:
     d = (
-        db.query(Exam.exam_date)
+        db.query(Exam.date)
         .join(Mark, Mark.exam_id == Exam.id)
-        .filter(Mark.student_id.in_(student_ids), Exam.exam_name == exam_name)
-        .order_by(Exam.exam_date.desc())
+        .filter(Mark.student_id.in_(student_ids), Exam.name == exam_name)
+        .order_by(Exam.date.desc())
         .first()
     )
     return d[0] if d else None
@@ -248,7 +256,7 @@ def _overall_percentage_for_exam(db: Session, student_id: int, exam_name: str, e
     rows = (
         db.query(Mark, Exam)
         .join(Exam, Mark.exam_id == Exam.id)
-        .filter(Mark.student_id == student_id, Exam.exam_name == exam_name, Exam.exam_date == exam_date)
+        .filter(Mark.student_id == student_id, Exam.name == exam_name, Exam.date == exam_date)
         .all()
     )
     if not rows:
@@ -279,7 +287,7 @@ def class_top_avg_bottom_for_exam(grade: str, section: str, exam_name: str) -> D
                 db.query(Mark, Exam, Subject)
                 .join(Exam, Mark.exam_id == Exam.id)
                 .join(Subject, Mark.subject_id == Subject.id)
-                .filter(Mark.student_id == s.id, Exam.exam_name == exam_name, Exam.exam_date == exam_date)
+                .filter(Mark.student_id == s.id, Exam.name == exam_name, Exam.date == exam_date)
                 .order_by(Subject.name.asc())
                 .all()
             )
@@ -349,8 +357,8 @@ def subject_wise_class_stats_for_exam(grade: str, section: str, exam_name: str) 
                 .join(Subject, Mark.subject_id == Subject.id)
                 .filter(
                     Mark.student_id.in_(student_ids),
-                    Exam.exam_name == exam_name,
-                    Exam.exam_date == exam_date,
+                    Exam.name == exam_name,
+                    Exam.date == exam_date,
                     Subject.name == sub_name,
                 )
                 .all()
@@ -405,8 +413,8 @@ def subject_wise_class_average_for_exam(grade: str, section: str, exam_name: str
                 .join(Subject, Mark.subject_id == Subject.id)
                 .filter(
                     Mark.student_id.in_(student_ids),
-                    Exam.exam_name == exam_name,
-                    Exam.exam_date == exam_date,
+                    Exam.name == exam_name,
+                    Exam.date == exam_date,
                     Subject.name == sub_name,
                 )
                 .all()
@@ -438,10 +446,10 @@ def student_vs_class_subject_average(student_id: int, exam_name: str) -> List[Di
     try:
         # latest exam date for this student + exam_name
         d = (
-            db.query(Exam.exam_date)
+            db.query(Exam.date)
             .join(Mark, Mark.exam_id == Exam.id)
-            .filter(Mark.student_id == student_id, Exam.exam_name == exam_name)
-            .order_by(Exam.exam_date.desc())
+            .filter(Mark.student_id == student_id, Exam.name == exam_name)
+            .order_by(Exam.date.desc())
             .first()
         )
         if not d:
@@ -452,7 +460,7 @@ def student_vs_class_subject_average(student_id: int, exam_name: str) -> List[Di
             db.query(Mark, Exam, Subject)
             .join(Exam, Mark.exam_id == Exam.id)
             .join(Subject, Mark.subject_id == Subject.id)
-            .filter(Mark.student_id == student_id, Exam.exam_name == exam_name, Exam.exam_date == latest_date)
+            .filter(Mark.student_id == student_id, Exam.name == exam_name, Exam.date == latest_date)
             .order_by(Subject.name.asc())
             .all()
         )
@@ -510,8 +518,8 @@ def subject_top_bottom_highlights(student_id: int, exam_name: str, top_n: int = 
                 .join(Exam, Mark.exam_id == Exam.id)
                 .filter(
                     Mark.student_id.in_(student_ids),
-                    Exam.exam_name == exam_name,
-                    Exam.exam_date == exam_date,
+                    Exam.name == exam_name,
+                    Exam.date == exam_date,
                     Subject.name == sub_name,
                 )
                 .all()

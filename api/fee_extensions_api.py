@@ -30,7 +30,7 @@ router = APIRouter()
 
 
 def _effective_school_id(current_user: UserDB, requested_school_id: Optional[str] = None) -> str:
-    if requested_school_id and (current_user.role or "").upper() == "SUPER_ADMIN":
+    if requested_school_id and (current_user.role or "").strip().lower() == "superadmin":
         return str(requested_school_id)
     return str(current_user.school_id)
 

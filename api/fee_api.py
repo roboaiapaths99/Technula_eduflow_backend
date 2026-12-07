@@ -58,14 +58,16 @@ def _get_effective_school_id(user: UserDB, school_id_override: Optional[str] = N
 
 
 def generate_receipt_number(db: Session, school_id: str, prefix: str = "RCP") -> str:
-    """Generates globally unique sequential receipt number e.g. RCP-2026-00042"""
+    """Generates globally unique receipt number e.g. RCP-2026-00042-A1B2"""
+    import secrets
     current_year = date.today().year
     count = db.query(func.count(FeePaymentDB.id)).filter(
         FeePaymentDB.school_id == school_id
     ).scalar() or 0
     seq = count + 1
     while True:
-        candidate = f"{prefix}-{current_year}-{seq:05d}"
+        suffix = secrets.token_hex(2).upper()
+        candidate = f"{prefix}-{current_year}-{seq:05d}-{suffix}"
         exists = db.query(FeePaymentDB.id).filter(FeePaymentDB.receipt_no == candidate).first()
         if not exists:
             return candidate
@@ -317,8 +319,9 @@ def list_fee_structures(
 
     total = query.count()
     if page is not None:
-        eff_limit = limit or 20
-        offset = (page - 1) * eff_limit
+        eff_page = max(1, page)
+        eff_limit = max(1, limit or 20)
+        offset = (eff_page - 1) * eff_limit
         rows = query.order_by(FeeStructureDB.grade.asc(), FeeStructureDB.due_date.asc()).offset(offset).limit(eff_limit).all()
     else:
         rows = query.order_by(FeeStructureDB.grade.asc(), FeeStructureDB.due_date.asc()).all()
@@ -1508,89 +1511,16 @@ def collect_counter_fee(
     }
 
 
-# ── Printable Official Receipt Endpoint ───────────────────────
-@router.get("/receipts/{receipt_no:path}")
-def get_fee_receipt(
-    receipt_no: str,
-    current_user: UserDB = Depends(get_current_user),
-    db: Session = Depends(get_db)
-):
-    payment = db.query(FeePaymentDB).filter(FeePaymentDB.receipt_no == receipt_no).first()
-    if not payment:
-        raise HTTPException(status_code=404, detail="Receipt not found")
-
-    if (current_user.role or "").strip().lower() in ["parent", "student"]:
-        link = db.query(ParentStudentDB).filter(
-            ParentStudentDB.parent_user_id == current_user.id,
-            ParentStudentDB.student_id == payment.student_id,
-            ParentStudentDB.is_verified == True,
-            ParentStudentDB.status == "approved",
-        ).first()
-        if not link:
-            raise HTTPException(status_code=403, detail="Unauthorized to view this receipt")
-    elif (current_user.role or "").strip() != "SuperAdmin":
-        target_school_id = _get_effective_school_id(current_user)
-        if str(payment.school_id) != target_school_id:
-            raise HTTPException(status_code=403, detail="Receipt belongs to another school")
-
-    student = db.query(StudentDB).filter(
-        StudentDB.id == payment.student_id,
-        StudentDB.school_id == payment.school_id
-    ).first()
-    school = db.query(SchoolDB).filter(SchoolDB.id == payment.school_id).first()
-    structure = db.query(FeeStructureDB).filter(FeeStructureDB.id == payment.fee_structure_id).first() if payment.fee_structure_id else None
-
-    is_completed = payment.gateway_status == "COMPLETED"
-    receipt_hash = (
-        hashlib.sha256(f"{receipt_no}:{payment.student_id}:{payment.total_paid}:academic-salt".encode()).hexdigest()[:16]
-        if is_completed else None
-    )
-
-    return {
-        "receipt_no": payment.receipt_no,
-        "payment_date": str(payment.payment_date),
-        "payment_mode": payment.payment_mode,
-        "gateway_status": payment.gateway_status,
-        "verified": is_completed,
-        "academic_year": getattr(payment, "academic_year", None) or (structure.academic_year if structure else None),
-        "transaction_ref": payment.transaction_ref,
-        "total_paid": payment.total_paid,
-        "base_amount": payment.base_amount_paid,
-        "fine_amount": payment.fine_amount_paid,
-        "discount_waiver": payment.discount_waiver,
-        "fine_waiver": getattr(payment, "fine_waiver", 0.0) or 0.0,
-        "remarks": payment.remarks,
-        "fee_head": structure.fee_head if structure else "General School Fee",
-        "installment_name": structure.installment_name if structure else "Term Installment",
-        "qr_verification_token": receipt_hash,
-        "verification_url": f"/fees/verify-receipt/{receipt_no}?token={receipt_hash}" if receipt_hash else None,
-        "school": {
-            "name": school.name if school else "Academic Institution",
-            "board": school.board if school else "CBSE",
-            "city": school.city if school else "",
-            "state": school.state if school else "",
-            "phone": school.phone if school else "",
-            "logo_url": school.logo_url if school else None,
-            "stamp_url": school.stamp_url if school else None,
-            "signature_url": school.signature_url if school else None,
-            "principal_name": school.principal_name if school else "",
-        },
-        "student": {
-            "name": student.name if student else "Scholar",
-            "admission_no": student.admission_no if student else "",
-            "grade": student.grade if student else "",
-            "section": student.section if student else "",
-            "father_name": student.father_name if student else "",
-        }
-    }
-
-
-def _verify_receipt_sig(school_id: str, receipt_no: str, sig: str) -> bool:
-    expected = hmac.new(
+def _sign_receipt_sig(school_id: str, receipt_no: str) -> str:
+    return hmac.new(
         settings.JWT_SECRET_KEY.encode(),
         f"receipt:{school_id}:{receipt_no}".encode(),
         hashlib.sha256,
     ).hexdigest()[:24]
+
+
+def _verify_receipt_sig(school_id: str, receipt_no: str, sig: str) -> bool:
+    expected = _sign_receipt_sig(school_id, receipt_no)
     return hmac.compare_digest(sig, expected)
 
 
@@ -1610,6 +1540,7 @@ def _authorize_receipt_access(
                 ParentStudentDB.parent_user_id == user.id,
                 ParentStudentDB.student_id == payment.student_id,
                 ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
             ).first()
             if not linked:
                 raise HTTPException(status_code=403, detail="Access denied for this receipt")
@@ -1619,7 +1550,7 @@ def _authorize_receipt_access(
     raise HTTPException(status_code=401, detail="Authentication or valid verification signature required")
 
 
-# ── Official Printable Fee Receipt (HTML / PDF) ───────────────
+# ── Official Printable Fee Receipt (HTML / PDF) — MUST precede greedy {receipt_no:path} ──
 @router.get("/receipts/{receipt_no:path}/html")
 def get_fee_receipt_html(
     receipt_no: str,
@@ -1689,6 +1620,86 @@ def get_fee_receipt_html(
 
     html_content = generate_html_fee_receipt(receipt_data)
     return Response(content=html_content, media_type="text/html")
+
+
+# ── Printable Official Receipt Endpoint ───────────────────────
+@router.get("/receipts/{receipt_no:path}")
+def get_fee_receipt(
+    receipt_no: str,
+    current_user: UserDB = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    role_lower = (current_user.role or "").strip().lower()
+    pay_query = db.query(FeePaymentDB).filter(FeePaymentDB.receipt_no == receipt_no)
+    if role_lower not in ["parent", "student", "superadmin"]:
+        target_school_id = _get_effective_school_id(current_user)
+        pay_query = pay_query.filter(FeePaymentDB.school_id == target_school_id)
+    payment = pay_query.first()
+    if not payment:
+        raise HTTPException(status_code=404, detail="Receipt not found")
+
+    if role_lower in ["parent", "student"]:
+        link = db.query(ParentStudentDB).filter(
+            ParentStudentDB.parent_user_id == current_user.id,
+            ParentStudentDB.student_id == payment.student_id,
+            ParentStudentDB.is_verified == True,
+            ParentStudentDB.status == "approved",
+        ).first()
+        if not link:
+            raise HTTPException(status_code=403, detail="Unauthorized to view this receipt")
+
+    student = db.query(StudentDB).filter(
+        StudentDB.id == payment.student_id,
+        StudentDB.school_id == payment.school_id
+    ).first()
+    school = db.query(SchoolDB).filter(SchoolDB.id == payment.school_id).first()
+    structure = db.query(FeeStructureDB).filter(FeeStructureDB.id == payment.fee_structure_id).first() if payment.fee_structure_id else None
+
+    is_completed = payment.gateway_status == "COMPLETED"
+    receipt_sig = _sign_receipt_sig(str(payment.school_id), payment.receipt_no)
+    receipt_hash = (
+        hashlib.sha256(f"{receipt_no}:{payment.student_id}:{payment.total_paid}:academic-salt".encode()).hexdigest()[:16]
+        if is_completed else None
+    )
+
+    return {
+        "receipt_no": payment.receipt_no,
+        "payment_date": str(payment.payment_date),
+        "payment_mode": payment.payment_mode,
+        "gateway_status": payment.gateway_status,
+        "verified": is_completed,
+        "academic_year": getattr(payment, "academic_year", None) or (structure.academic_year if structure else None),
+        "transaction_ref": payment.transaction_ref,
+        "total_paid": payment.total_paid,
+        "base_amount": payment.base_amount_paid,
+        "fine_amount": payment.fine_amount_paid,
+        "discount_waiver": payment.discount_waiver,
+        "fine_waiver": getattr(payment, "fine_waiver", 0.0) or 0.0,
+        "remarks": payment.remarks,
+        "fee_head": structure.fee_head if structure else "General School Fee",
+        "installment_name": structure.installment_name if structure else "Term Installment",
+        "qr_verification_token": receipt_hash,
+        "receipt_sig": receipt_sig,
+        "verification_url": f"/fees/verify-receipt/{receipt_no}?sig={receipt_sig}" if receipt_sig else None,
+        "school": {
+            "name": school.name if school else "Academic Institution",
+            "board": school.board if school else "CBSE",
+            "city": school.city if school else "",
+            "state": school.state if school else "",
+            "phone": school.phone if school else "",
+            "logo_url": school.logo_url if school else None,
+            "stamp_url": school.stamp_url if school else None,
+            "signature_url": school.signature_url if school else None,
+            "principal_name": school.principal_name if school else "",
+        },
+        "student": {
+            "name": student.name if student else "Scholar",
+            "admission_no": student.admission_no if student else "",
+            "grade": student.grade if student else "",
+            "section": student.section if student else "",
+            "father_name": student.father_name if student else "",
+        }
+    }
 
 
 # ── Public QR Receipt Verification Endpoint ───────────────────

@@ -4,6 +4,8 @@ Supports Cloudflare R2 and AWS S3 object storage with automatic fallback to loca
 """
 from __future__ import annotations
 import os
+import hmac
+import hashlib
 import uuid
 import logging
 from pathlib import Path
@@ -14,6 +16,21 @@ from core.config import settings
 logger = logging.getLogger("service.storage")
 
 LOCAL_STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
+def sign_asset_key(asset_key: str) -> str:
+    clean_key = (asset_key or "").lstrip("/")
+    return hmac.new(
+        settings.JWT_SECRET_KEY.encode(),
+        f"asset:{clean_key}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:24]
+
+
+def verify_asset_sig(asset_key: str, sig: Optional[str]) -> bool:
+    if not sig:
+        return False
+    return hmac.compare_digest(sig, sign_asset_key(asset_key))
 
 
 def is_s3_configured() -> bool:
@@ -86,7 +103,7 @@ def upload_bytes(
 
                 logger.info(f"[Storage] Successfully uploaded to R2/S3: {unique_key}")
                 return {
-                    "url": f"/upload/asset/{unique_key}",
+                    "url": f"/upload/asset/{unique_key}?sig={sign_asset_key(unique_key)}",
                     "storage": "r2" if (settings.effective_s3_endpoint_url and "r2.cloudflarestorage.com" in settings.effective_s3_endpoint_url) else "s3",
                     "filename": original_filename,
                     "size": len(data),
@@ -105,7 +122,8 @@ def upload_bytes(
     with open(local_path, "wb") as f:
         f.write(data)
 
-    local_url = f"/static/{subfolder}/{local_filename}"
+    local_key = f"{subfolder}/{local_filename}"
+    local_url = f"/upload/asset/{local_key}?sig={sign_asset_key(local_key)}"
     logger.info(f"[Storage] Saved locally: {local_url}")
     return {
         "url": local_url,
@@ -113,7 +131,7 @@ def upload_bytes(
         "filename": original_filename,
         "size": len(data),
         "content_type": content_type,
-        "key": f"{subfolder}/{local_filename}",
+        "key": local_key,
     }
 
 

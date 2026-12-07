@@ -38,8 +38,20 @@ async def websocket_endpoint(
 ):
     """
     WebSocket endpoint for authenticated users.
-    Connect with ws://host:8000/realtime/ws?token=<JWT_TOKEN>
+    Supports first-message {"type": "auth", "token": "<JWT>"} (preferred) or ?token=<JWT>.
     """
+    already_accepted = False
+    if not token:
+        await websocket.accept()
+        already_accepted = True
+        try:
+            raw_auth = await asyncio.wait_for(websocket.receive_text(), timeout=5.0)
+            auth_msg = json.loads(raw_auth)
+            if isinstance(auth_msg, dict) and auth_msg.get("type") == "auth":
+                token = auth_msg.get("token")
+        except Exception:
+            await websocket.close(code=4001, reason="Missing authentication token")
+            return
     if not token:
         await websocket.close(code=4001, reason="Missing authentication token")
         return
@@ -49,10 +61,51 @@ async def websocket_endpoint(
         await websocket.close(code=4003, reason="Invalid or expired token")
         return
 
-    user_id = str(payload.get("sub") or payload.get("id"))
+    raw_uid = payload.get("sub") or payload.get("id")
+    if not raw_uid:
+        await websocket.close(code=4003, reason="Invalid token payload")
+        return
+    user_id = str(raw_uid)
     school_id = str(payload.get("school_id") or "")
+    extra_school_ids = []
 
-    await manager.connect(websocket, user_id=user_id, school_id=school_id)
+    db = SessionLocal()
+    try:
+        from models.school import SchoolDB
+        from models.parent_student_db import ParentStudentDB
+        from models.student_db import StudentDB
+        from auth.auth_service import compute_password_version
+        user = db.query(UserDB).filter(UserDB.id == user_id).first()
+        if not user or not getattr(user, "is_active", True) or getattr(user, "deleted_at", None) is not None:
+            await websocket.close(code=4003, reason="User inactive or deleted")
+            return
+        token_pwd_v = payload.get("pwd_v")
+        if token_pwd_v and token_pwd_v != compute_password_version(user.password_hash):
+            await websocket.close(code=4003, reason="Token revoked")
+            return
+        if school_id:
+            sch = db.query(SchoolDB).filter(SchoolDB.id == school_id).first()
+            if sch and getattr(sch, "is_suspended", False):
+                await websocket.close(code=4003, reason="School account suspended")
+                return
+        if (getattr(user, "role", "") or "").strip().lower() == "parent":
+            child_schools = (
+                db.query(StudentDB.school_id)
+                .join(ParentStudentDB, ParentStudentDB.student_id == StudentDB.id)
+                .filter(
+                    ParentStudentDB.parent_user_id == user.id,
+                    ParentStudentDB.is_verified == True,
+                    ParentStudentDB.status == "approved",
+                    StudentDB.is_active == True,
+                )
+                .distinct()
+                .all()
+            )
+            extra_school_ids = [str(row[0]) for row in child_schools if row and row[0]]
+    finally:
+        db.close()
+
+    await manager.connect(websocket, user_id=user_id, school_id=school_id, accept=not already_accepted, school_ids=extra_school_ids)
     try:
         # Send initial connection handshake
         await websocket.send_text(json.dumps({
@@ -78,6 +131,12 @@ async def websocket_endpoint(
                         authorized = len(parts) == 2 and user_id in parts
                         if authorized:
                             other_id = parts[1] if parts[0] == user_id else parts[0]
+                            import uuid as _uuid
+                            try:
+                                _uuid.UUID(str(other_id))
+                            except ValueError:
+                                authorized = False
+                        if authorized:
                             db = SessionLocal()
                             try:
                                 other_user = db.query(UserDB).filter(UserDB.id == other_id).first()
@@ -110,10 +169,10 @@ async def websocket_endpoint(
                 pass
 
     except WebSocketDisconnect:
-        await manager.disconnect(websocket, user_id=user_id, school_id=school_id)
+        await manager.disconnect(websocket, user_id=user_id, school_id=school_id, school_ids=extra_school_ids)
     except Exception as e:
         logger.warning(f"WebSocket error for user {user_id}: {e}")
-        await manager.disconnect(websocket, user_id=user_id, school_id=school_id)
+        await manager.disconnect(websocket, user_id=user_id, school_id=school_id, school_ids=extra_school_ids)
 
 
 @router.get("/sse/kpis")

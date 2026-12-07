@@ -406,7 +406,7 @@ def update_timetable_slot(
     if not slot:
         raise HTTPException(status_code=404, detail="Timetable slot not found")
 
-    if user.role != "SuperAdmin" and str(slot.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(slot.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
     _require_admin_or_class_teacher(db, user, slot.grade, slot.section)
 
@@ -438,7 +438,7 @@ def delete_timetable_slot(
     if not slot:
         raise HTTPException(status_code=404, detail="Timetable slot not found")
 
-    if user.role != "SuperAdmin" and str(slot.school_id) != str(user.school_id):
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin" and str(slot.school_id) != str(user.school_id):
         raise HTTPException(status_code=403, detail="Access denied")
     _require_admin_or_class_teacher(db, user, slot.grade, slot.section)
 

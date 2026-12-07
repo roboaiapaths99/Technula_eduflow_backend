@@ -16,8 +16,13 @@ router = APIRouter()
 
 
 def _enforce_student_access(user, student, db: Session):
-    role = (getattr(user, "role", "") or "").lower()
-    if role == "admin":
+    role = (getattr(user, "role", "") or "").strip().lower()
+    if role == "superadmin":
+        return
+    if hasattr(student, "school_id") and getattr(student, "school_id", None):
+        if not getattr(user, "school_id", None) or str(user.school_id) != str(student.school_id):
+            raise HTTPException(status_code=403, detail="Access denied: cross-tenant student")
+    if role in {"admin", "principal", "vice_principal", "vice-principal", "schooladmin", "director"}:
         return
 
     if role == "parent":
@@ -26,13 +31,15 @@ def _enforce_student_access(user, student, db: Session):
             .filter(
                 ParentStudentDB.parent_user_id == user.id,
                 ParentStudentDB.student_id == student.id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
             )
             .first()
         )
         if not ok:
             raise HTTPException(status_code=403, detail="Forbidden")
 
-    if role == "teacher":
+    if role in {"teacher", "classteacher", "subjectteacher", "staff", "head_teacher"}:
         ok = (
             db.query(TeacherAssignmentDB)
             .filter(
@@ -48,7 +55,7 @@ def _enforce_student_access(user, student, db: Session):
 
 @router.post("/{student_id}/ai-insights", summary="Generate academic summary")
 def get_ai_insights(
-    student_id: int,
+    student_id: str,
     user=Depends(require_role(["Parent", "Teacher", "Admin"])),
     db: Session = Depends(get_db),
 ):

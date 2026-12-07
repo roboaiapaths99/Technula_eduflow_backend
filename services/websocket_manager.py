@@ -23,37 +23,41 @@ class ConnectionManager:
         self._lock = asyncio.Lock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
-    async def connect(self, websocket: WebSocket, user_id: str, school_id: Optional[str] = None):
-        await websocket.accept()
+    async def connect(self, websocket: WebSocket, user_id: str, school_id: Optional[str] = None, accept: bool = True, school_ids: Optional[list] = None):
+        if accept:
+            await websocket.accept()
         try:
             self._loop = asyncio.get_running_loop()
         except RuntimeError:
             pass
+        all_schools = {str(s) for s in ([school_id] + list(school_ids or [])) if s}
         async with self._lock:
             # Register user
             if user_id not in self.user_connections:
                 self.user_connections[user_id] = set()
             self.user_connections[user_id].add(websocket)
 
-            # Register school
-            if school_id:
-                if school_id not in self.school_connections:
-                    self.school_connections[school_id] = set()
-                self.school_connections[school_id].add(websocket)
+            # Register all associated schools (supports multi-school parents)
+            for sid in all_schools:
+                if sid not in self.school_connections:
+                    self.school_connections[sid] = set()
+                self.school_connections[sid].add(websocket)
 
-        logger.info(f"[WS] Connected user {user_id} in school {school_id}")
+        logger.info(f"[WS] Connected user {user_id} in schools {sorted(all_schools)}")
 
-    async def disconnect(self, websocket: WebSocket, user_id: str, school_id: Optional[str] = None):
+    async def disconnect(self, websocket: WebSocket, user_id: str, school_id: Optional[str] = None, school_ids: Optional[list] = None):
+        all_schools = {str(s) for s in ([school_id] + list(school_ids or [])) if s}
         async with self._lock:
             if user_id in self.user_connections:
                 self.user_connections[user_id].discard(websocket)
                 if not self.user_connections[user_id]:
                     del self.user_connections[user_id]
 
-            if school_id and school_id in self.school_connections:
-                self.school_connections[school_id].discard(websocket)
-                if not self.school_connections[school_id]:
-                    del self.school_connections[school_id]
+            for sid in all_schools:
+                if sid in self.school_connections:
+                    self.school_connections[sid].discard(websocket)
+                    if not self.school_connections[sid]:
+                        del self.school_connections[sid]
 
             # Clean from conversations
             for conv_id in list(self.conversation_connections.keys()):

@@ -88,7 +88,10 @@ def register_device_token(
     db: Session = Depends(get_db),
 ):
     """Save FCM/Expo device push token for mobile notifications."""
-    token_val = req.get_token()
+    try:
+        token_val = req.get_token()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     user.fcm_token = token_val
     db.commit()
     return {"status": "success", "message": "Device push token registered", "token": token_val[:15] + "..."}

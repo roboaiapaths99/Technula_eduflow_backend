@@ -11,13 +11,14 @@ from __future__ import annotations
 import os
 import re
 import io
+import hmac
 import uuid
 import base64
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
 
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, UploadFile, File, Form, Response
 from sqlalchemy.orm import Session
 from cryptography.fernet import Fernet
 try:
@@ -32,7 +33,7 @@ from models.user_db import UserDB
 from models.parent_student_db import ParentStudentDB
 from models.student_exam_sheet_db import StudentExamSheetDB
 from core.config import settings
-from auth.dependencies import get_current_user, require_role
+from auth.dependencies import get_current_user, get_current_user_optional, require_role
 from auth.plan_guard import require_feature
 
 router = APIRouter(
@@ -50,6 +51,20 @@ import hashlib
 _secret_raw = (getattr(settings, "EXAM_SHEET_ENCRYPTION_KEY", None) or settings.JWT_SECRET_KEY).encode("utf-8")
 _master_key = base64.urlsafe_b64encode(hashlib.sha256(_secret_raw).digest())
 cipher = Fernet(_master_key)
+
+
+def _sign_sheet_sig(school_id: str, sheet_id: str) -> str:
+    return hmac.new(
+        settings.JWT_SECRET_KEY.encode(),
+        f"sheet:{school_id}:{sheet_id}".encode(),
+        hashlib.sha256,
+    ).hexdigest()[:24]
+
+
+def _verify_sheet_sig(school_id: str, sheet_id: str, sig: Optional[str]) -> bool:
+    if not sig:
+        return False
+    return hmac.compare_digest(sig, _sign_sheet_sig(school_id, sheet_id))
 
 
 def _get_effective_school_id(user: UserDB, school_id_override: Optional[str] = None) -> str:
@@ -213,22 +228,30 @@ def list_student_exam_sheets(
     if not student:
         raise HTTPException(status_code=404, detail="Student not found in your school")
 
-    if (current_user.role or "").lower() == "parent":
-        link = db.query(ParentStudentDB).filter(
-            ParentStudentDB.student_id == student_id,
-            ParentStudentDB.parent_user_id == current_user.id,
-            ParentStudentDB.is_verified == True
-        ).first()
-        if not link:
-            raise HTTPException(
-                status_code=403,
-                detail="Access Denied: You are not authorized to view this student's exam papers."
-            )
+    is_superadmin = (current_user.role or "").strip().lower() == "superadmin"
+    if is_superadmin:
+        sheets = db.query(StudentExamSheetDB).filter(
+            StudentExamSheetDB.student_id == student_id
+        ).order_by(StudentExamSheetDB.created_at.desc()).all()
+    else:
+        target_school_id = _get_effective_school_id(current_user)
+        if (current_user.role or "").lower() == "parent":
+            link = db.query(ParentStudentDB).filter(
+                ParentStudentDB.student_id == student_id,
+                ParentStudentDB.parent_user_id == current_user.id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
+            ).first()
+            if not link:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Access Denied: You are not authorized to view this student's exam papers."
+                )
 
-    sheets = db.query(StudentExamSheetDB).filter(
-        StudentExamSheetDB.student_id == student_id,
-        StudentExamSheetDB.school_id == target_school_id
-    ).order_by(StudentExamSheetDB.created_at.desc()).all()
+        sheets = db.query(StudentExamSheetDB).filter(
+            StudentExamSheetDB.student_id == student_id,
+            StudentExamSheetDB.school_id == target_school_id
+        ).order_by(StudentExamSheetDB.created_at.desc()).all()
 
     return [
         {
@@ -242,6 +265,7 @@ def list_student_exam_sheets(
             "original_filename": s.original_filename,
             "encryption_algorithm": "AES-256",
             "teacher_notes": s.teacher_notes,
+            "view_sig": _sign_sheet_sig(str(s.school_id), str(s.id)),
             "uploaded_at": s.created_at.strftime("%b %d, %Y") if s.created_at else "Recent",
         }
         for s in sheets
@@ -251,26 +275,30 @@ def list_student_exam_sheets(
 @router.get("/view/{sheet_id}")
 def view_decrypted_exam_sheet(
     sheet_id: str,
-    current_user: UserDB = Depends(get_current_user),
+    sig: Optional[str] = Query(None),
+    current_user: Optional[UserDB] = Depends(get_current_user_optional),
     db: Session = Depends(get_db)
 ):
-    target_school_id = _get_effective_school_id(current_user)
-
-    sheet = db.query(StudentExamSheetDB).filter(
-        StudentExamSheetDB.id == sheet_id,
-        StudentExamSheetDB.school_id == target_school_id
-    ).first()
+    sheet = db.query(StudentExamSheetDB).filter(StudentExamSheetDB.id == sheet_id).first()
     if not sheet:
         raise HTTPException(status_code=404, detail="Exam sheet not found")
 
-    if (current_user.role or "").lower() == "parent":
-        link = db.query(ParentStudentDB).filter(
-            ParentStudentDB.student_id == sheet.student_id,
-            ParentStudentDB.parent_user_id == current_user.id,
-            ParentStudentDB.is_verified == True
-        ).first()
-        if not link:
+    if current_user is None:
+        if not _verify_sheet_sig(str(sheet.school_id), str(sheet.id), sig):
+            raise HTTPException(status_code=401, detail="Not authenticated")
+    elif (current_user.role or "").strip().lower() != "superadmin":
+        target_school_id = _get_effective_school_id(current_user)
+        if str(sheet.school_id) != target_school_id:
             raise HTTPException(status_code=403, detail="Access Denied")
+        if (current_user.role or "").lower() == "parent":
+            link = db.query(ParentStudentDB).filter(
+                ParentStudentDB.student_id == sheet.student_id,
+                ParentStudentDB.parent_user_id == current_user.id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
+            ).first()
+            if not link:
+                raise HTTPException(status_code=403, detail="Access Denied")
 
     if not os.path.exists(sheet.encrypted_file_path):
         raise HTTPException(status_code=404, detail="Encrypted file archive missing on server")

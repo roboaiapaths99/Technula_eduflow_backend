@@ -524,18 +524,30 @@ def get_student_attendance(
 ):
     """Get attendance history and percentage for a student."""
     # Verify student access
-    if user.role != "SuperAdmin":
+    if (getattr(user, "role", "") or "").strip().lower() != "superadmin":
         student = db.query(StudentDB).filter(StudentDB.id == student_id).first()
         if not student:
             raise HTTPException(status_code=404, detail="Student not found")
 
-        # For parents / students: check parent-student link or matching school
-        if (user.role or "").strip().lower() in ["parent", "student"]:
+        # For parents / students: require verified approved link or student self
+        role_lower = (user.role or "").strip().lower()
+        if role_lower in ["parent", "student"]:
             link = db.query(ParentStudentDB).filter(
                 ParentStudentDB.parent_user_id == user.id,
                 ParentStudentDB.student_id == student_id,
+                ParentStudentDB.is_verified == True,
+                ParentStudentDB.status == "approved",
             ).first()
-            if not link and user.school_id and str(student.school_id) != str(user.school_id):
+            is_self = (
+                role_lower == "student"
+                and user.school_id
+                and str(student.school_id) == str(user.school_id)
+                and (
+                    (student.admission_no and student.admission_no.lower() in (user.email or "").lower())
+                    or (user.full_name and student.name and user.full_name.lower() == student.name.lower())
+                )
+            )
+            if not link and not is_self:
                 raise HTTPException(status_code=403, detail="You do not have access to this student's records")
         else:
             # For school staff: ensure student belongs to user's school and authorized class
