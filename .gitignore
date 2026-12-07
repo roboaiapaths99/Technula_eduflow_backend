@@ -33,8 +33,14 @@ static/uploads/*
 !static/uploads/.gitkeep
 static/school_assets/*
 !static/school_assets/.gitkeep
+encrypted_storage/
+*.enc
 
-# Logs & OS artifacts
+# Logs, Caches & OS artifacts
 *.log
+*.bak
+*.tmp
+.ruff_cache/
+.mypy_cache/
 .DS_Store
 Thumbs.db
